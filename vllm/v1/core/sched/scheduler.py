@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import math
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -50,6 +51,7 @@ from vllm.v1.core.sched.encoder_time_budget import (
     StepBudget,
     StepCostModel,
     fit_request,
+    plan_allowances,
     prefill_order,
 )
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
@@ -101,6 +103,10 @@ logger = init_logger(__name__)
 
 
 class Scheduler(SchedulerInterface):
+    # Class-level default so schedulers built without __init__ (as some tests
+    # do with object.__new__) still see the time budget as off.
+    time_budget: StepBudget | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -432,6 +438,8 @@ class Scheduler(SchedulerInterface):
             )
         # Predicted cost charged per request this step, refunded on preemption.
         self._time_charged: dict[str, float] = {}
+        # Per in-progress prefill, its share of this step's plan (ms).
+        self._running_allowance_ms: dict[str, float] = {}
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -793,6 +801,10 @@ class Scheduler(SchedulerInterface):
             self.time_budget.begin_step(
                 sum(1 for r in self.running if not r.is_prefill_chunk)
             )
+            # In-progress prefills run before the waiting queue; cap each at
+            # its share of a plan made in one priority order, so an urgent
+            # waiting request isn't crowded out.
+            self._running_allowance_ms = self._plan_running_allowances()
 
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
@@ -911,6 +923,9 @@ class Scheduler(SchedulerInterface):
                 )
 
             if self.time_budget is not None and request.is_prefill_chunk:
+                allowance_ms = self._running_allowance_ms.get(
+                    request.request_id, math.inf
+                )
                 (
                     num_new_tokens,
                     encoder_inputs_to_schedule,
@@ -927,6 +942,7 @@ class Scheduler(SchedulerInterface):
                     duplicate_encoder_inputs,
                     encoder_compute_budget,
                     new_encoder_compute_budget,
+                    allowance_ms,
                 )
 
             # Multi-module MTP: avoid ending a prefill chunk within
@@ -2951,13 +2967,15 @@ class Scheduler(SchedulerInterface):
         duplicate_inputs: list[int],
         encoder_compute_budget: int,
         new_encoder_compute_budget: int,
+        allowance_ms: float = math.inf,
     ) -> tuple[int, list[int] | None, list[int], list[int], int, float]:
         """Trim a request's chunk to the time left in this step.
 
         Runs after `_try_schedule_encoder_inputs`, so `encoder_inputs` are the
         images this chunk reaches that still need encoding. Their encode is
         all-or-nothing: if it doesn't fit, the chunk stops before the first of
-        them. Returns the trimmed values and the chunk's predicted cost.
+        them. `allowance_ms` further limits an in-progress prefill to its share
+        of the step plan. Returns the trimmed values and the chunk's cost.
         """
         assert self.time_budget is not None
         cost = self.time_budget.cost
@@ -2971,7 +2989,7 @@ class Scheduler(SchedulerInterface):
         else:
             image_start, encoder_tokens = None, 0
         n, encode = fit_request(
-            self.time_budget.remaining_ms(),
+            min(self.time_budget.remaining_ms(), allowance_ms),
             num_new_tokens,
             image_start,
             encoder_tokens,
@@ -2982,6 +3000,7 @@ class Scheduler(SchedulerInterface):
             and not encode
             and image_start == 0
             and self.time_budget.is_empty()
+            and allowance_ms > 0
         ):
             # The image doesn't fit even in a step with nothing else in it.
             # Run it alone rather than never: an item that fits no step would
@@ -3055,6 +3074,44 @@ class Scheduler(SchedulerInterface):
         replace it with a simulated clock."""
         return time.time()
 
+    def _pending_prefill(self, request: Request, key: str) -> PendingPrefill:
+        """A request's remaining prefill work, as the time budget sees it."""
+        computed = request.num_computed_tokens
+        encoder_tokens = sum(
+            request.get_num_encoder_embeds(i)
+            for i, f in enumerate(request.mm_features or [])
+            if f.mm_position.offset + f.mm_position.length > computed
+            and self.encoder_cache_manager.get_cached_num_encoder_embeds(request, i)
+            is None
+        )
+        return PendingPrefill(
+            req_id=key,
+            kind="image" if request.has_encoder_inputs else "text",
+            arrival_ms=1000.0 * request.arrival_time,
+            remaining_prompt_tokens=request.num_tokens - computed,
+            remaining_encoder_tokens=encoder_tokens,
+        )
+
+    def _plan_running_allowances(self) -> dict[str, float]:
+        """Per in-progress prefill, the ms it may use this step."""
+        assert self.time_budget is not None
+        running = [r for r in self.running if r.is_prefill_chunk]
+        if not running:
+            return {}
+        waiting = [
+            r
+            for r in itertools.islice(self.waiting, 256)
+            if r.status == RequestStatus.WAITING and not r.num_computed_tokens
+        ]
+        pending = [self._pending_prefill(r, r.request_id) for r in running + waiting]
+        plan = plan_allowances(
+            self.time_budget,
+            pending,
+            1000.0 * self._now(),
+            self.scheduler_config.time_budget_ttft_ms,
+        )
+        return {r.request_id: plan[r.request_id] for r in running}
+
     def _reorder_waiting_by_slack(self) -> None:
         """Order plain waiting requests by TTFT slack, with aging.
 
@@ -3076,19 +3133,7 @@ class Scheduler(SchedulerInterface):
         if len(slots) < 2:
             return
         now_ms = 1000.0 * self._now()
-        pending = [
-            PendingPrefill(
-                req_id=str(i),
-                kind="image" if head[i].has_encoder_inputs else "text",
-                arrival_ms=1000.0 * head[i].arrival_time,
-                remaining_prompt_tokens=head[i].num_tokens,
-                remaining_encoder_tokens=sum(
-                    head[i].get_num_encoder_embeds(j)
-                    for j in range(len(head[i].mm_features or []))
-                ),
-            )
-            for i in slots
-        ]
+        pending = [self._pending_prefill(head[i], str(i)) for i in slots]
         order = [
             int(p.req_id)
             for p in prefill_order(

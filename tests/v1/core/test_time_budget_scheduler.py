@@ -52,6 +52,9 @@ def add(scheduler, clock, req_id, num_tokens, image_offset=None, max_tokens=1000
     (req,) = create_requests(
         num_requests=1,
         num_tokens=num_tokens,
+        # A distinct identifier per image: the helper's default would name every
+        # request's first image the same, and identical images share one encode.
+        mm_hashes_list=[[f"{req_id}-image"]] if positions else None,
         mm_positions=positions,
         max_tokens=max_tokens,
         ignore_eos=True,
@@ -176,7 +179,7 @@ def test_no_step_exceeds_budget_and_images_never_stack(monkeypatch):
         for rid in stepped:
             assert before[rid] + out.num_scheduled_tokens[rid] > 15
         encoded.update(stepped)
-        if all(r.num_computed_tokens >= r.num_tokens for r in imgs):
+        if all(r.num_computed_tokens >= r.num_prompt_tokens for r in imgs):
             break
     assert encoded == {"img0", "img1"}
 
@@ -191,6 +194,49 @@ def test_control_without_budget_images_stack(monkeypatch):
     out, before = run_step(s)
     assert {"img0", "img1"} <= set(out.scheduled_encoder_inputs)
     assert composition_cost_ms(s, out, before) > 350
+
+
+# --- 2b. in-progress images vs urgent waiting text (v2) ------------------------
+
+
+@pytest.mark.parametrize("v2", [True, False])
+def test_waiting_text_not_crowded_out_by_in_progress_image(monkeypatch, v2):
+    """An image mid-prefill runs before the waiting queue. With the step plan
+    (v2), it is capped so a waiting text prompt with less slack still fits in
+    the step; without it (v1, the control), the image takes its share first
+    and the text prompt is cut short, delaying its first token by a step."""
+    s = make_scheduler(time_budget_ms=350)
+    clock = Clock(monkeypatch, s)
+    _start_decoders(s, clock)
+    img = add(s, clock, "img", 2331, image_offset=15)
+    run_step(s)  # encode + first chunk: the image is now in progress
+    assert 0 < img.num_computed_tokens < img.num_prompt_tokens
+    if not v2:
+        monkeypatch.setattr(s, "_plan_running_allowances", lambda: {})
+    clock.advance_ms(300)
+    add(s, clock, "txt", 3000)  # 270 ms of prefill, 230 ms of slack
+    out, _ = run_step(s)
+    if v2:
+        assert out.num_scheduled_tokens.get("txt") == 3000
+        assert out.num_scheduled_tokens.get("img", 0) < img.num_prompt_tokens
+    else:
+        assert out.num_scheduled_tokens.get("txt", 0) < 3000
+
+
+def test_in_progress_image_still_finishes_with_steady_text(monkeypatch):
+    """The plan must not starve an in-progress image either."""
+    s = make_scheduler(time_budget_ms=350)
+    clock = Clock(monkeypatch, s)
+    img = add(s, clock, "img", 2331, image_offset=15)
+    run_step(s)
+    for step in range(20):
+        add(s, clock, f"t{step}", 3000)
+        run_step(s)
+        clock.advance_ms(350)
+        if img.num_computed_tokens >= img.num_prompt_tokens:
+            break
+    assert img.num_computed_tokens >= img.num_prompt_tokens
+    assert 350.0 * step <= 3000 + 2 * 350  # within its aging bound plus a step
 
 
 # --- 3. oversized image ----------------------------------------------------------
@@ -221,8 +267,13 @@ def test_image_larger_than_any_step_still_runs(monkeypatch, with_text):
         pytest.fail("oversized image was never scheduled")
     if not with_text:
         assert step == 0
-    while img.num_computed_tokens < img.num_tokens:
+    # Its prompt then finishes from the encoder cache (num_tokens keeps growing
+    # once it decodes, so compare with the prompt length).
+    for _ in range(10):
+        if img.num_computed_tokens >= img.num_prompt_tokens:
+            break
         run_step(s)
+    assert img.num_computed_tokens >= img.num_prompt_tokens
 
 
 # --- 4. feedback -----------------------------------------------------------------

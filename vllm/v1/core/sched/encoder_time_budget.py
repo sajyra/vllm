@@ -43,7 +43,9 @@ class StepCostModel:
         """Most prompt tokens whose predicted prefill time fits in `ms`."""
         if ms <= 0:
             return 0
-        return int(ms // (self.scale * self.per_prefill_token_ms))
+        # The tolerance keeps float rounding (270 / 0.09 = 2999.999...) from
+        # dropping the last token of a chunk planned to fit exactly.
+        return int(ms / (self.scale * self.per_prefill_token_ms) + 1e-6)
 
 
 def fit_request(
@@ -152,6 +154,14 @@ class StepBudget:
     def remaining_ms(self) -> float:
         return max(0.0, self._limit_ms - self._used_ms)
 
+    @property
+    def limit_ms(self) -> float:
+        return self._limit_ms
+
+    @property
+    def used_ms(self) -> float:
+        return self._used_ms
+
     def predicted_ms(self) -> float:
         """Predicted GPU time of the step as scheduled so far."""
         return self._used_ms
@@ -231,3 +241,44 @@ def prefill_order(
     on_time.sort(key=lambda t: (t[0], t[1]))
     late.sort(key=lambda t: (t[0], t[1]))
     return aged + [p for *_, p in on_time] + [p for *_, p in late]
+
+
+def plan_allowances(
+    budget: StepBudget,
+    pending: list[PendingPrefill],
+    now_ms: float,
+    ttft_target_ms: Mapping[str, float],
+    aging_factor: float = 2.0,
+) -> dict[str, float]:
+    """Share this step's remaining time among pending prefills by priority.
+
+    The scheduler runs in-progress prefills before the waiting queue, in an
+    order it can't change (it also picks preemption victims). This plans the
+    step as if everyone stood in one line, in `prefill_order`, and returns how
+    many ms each request may use. Applied to in-progress prefills, it leaves
+    the time an urgent waiting request needs for the waiting loop.
+
+    Each request gets as much of its remaining work as fits, except that an
+    image still to be encoded gets nothing unless its encode fits. A request
+    planned to finish its prompt delivers its first token at the end of the
+    step, so the step's limit shrinks to its TTFT deadline if that's sooner
+    (as `StepBudget.cap` does when the scheduler admits it).
+    """
+    cost = budget.cost
+    limit, used = budget.limit_ms, budget.used_ms
+    allowance: dict[str, float] = {}
+    for p in prefill_order(pending, now_ms, cost, ttft_target_ms, aging_factor):
+        left = max(0.0, limit - used)
+        encode = cost.encode_ms(p.remaining_encoder_tokens)
+        full = cost.prefill_ms(p.remaining_prompt_tokens) + encode
+        if p.remaining_encoder_tokens and left < encode + cost.prefill_ms(1):
+            give = 0.0
+        else:
+            give = min(full, left)
+        allowance[p.req_id] = give
+        used += give
+        if give > 0 and give >= full:
+            deadline = ttft_target_ms[p.kind] - (now_ms - p.arrival_ms)
+            if deadline >= used:
+                limit = min(limit, deadline)
+    return allowance

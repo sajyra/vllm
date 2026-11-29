@@ -9,6 +9,7 @@ from vllm.v1.core.sched.encoder_time_budget import (
     StepBudget,
     StepCostModel,
     fit_request,
+    plan_allowances,
     prefill_order,
     ttft_slack_ms,
 )
@@ -207,3 +208,66 @@ def test_images_yield_to_text_early_then_move_up(cost):
 def test_slack_value(cost):
     p = PendingPrefill("R2", "image", 0, 2331, 2304)
     assert ttft_slack_ms(p, 1000, cost, 1500) == pytest.approx(1500 - 1000 - 497.79)
+
+
+# --- plan_allowances ---------------------------------------------------------
+
+
+def _scenario(cost):
+    # 16 decoders; two in-progress images and two waiting texts (now = 1000 ms).
+    b = StepBudget(cost)
+    b.begin_step(16)
+    pending = [
+        PendingPrefill("I", "image", 100, 1800, 0),  # encoded already, 162 ms left
+        PendingPrefill("J", "image", 800, 2316, 2304),  # still needs its encode
+        PendingPrefill("T1", "text", 600, 500, 0),  # 55 ms of slack
+        PendingPrefill("T2", "text", 950, 3000, 0),  # 180 ms of slack
+    ]
+    return b, pending
+
+
+def test_urgent_waiting_text_gets_time_before_in_progress_images(cost):
+    b, pending = _scenario(cost)
+    a = plan_allowances(b, pending, 1000, TARGETS)
+    assert a["T1"] == pytest.approx(45.0)
+    # T1 finishes its prompt, so the step must end by its deadline (100 ms):
+    # T2 gets what's left of that, and the images wait a step.
+    assert a["T2"] == pytest.approx(100 - 12.08 - 45.0)
+    assert a["I"] == 0.0 and a["J"] == 0.0
+
+
+def test_in_progress_image_runs_when_nothing_is_urgent(cost):
+    b = StepBudget(cost)
+    b.begin_step(16)
+    pending = [
+        PendingPrefill("I", "image", 100, 1800, 0),
+        PendingPrefill("T", "text", 990, 500, 0),  # plenty of slack
+    ]
+    a = plan_allowances(b, pending, 1000, TARGETS)
+    assert a["I"] == pytest.approx(162.0)
+    assert a["T"] == pytest.approx(45.0)
+
+
+def test_aged_in_progress_image_goes_first(cost):
+    b = StepBudget(cost)
+    b.begin_step(16)
+    pending = [
+        PendingPrefill("old", "image", -2500, 1800, 0),  # waited 3.5 s: aged
+        PendingPrefill("T", "text", 700, 3000, 0),
+    ]
+    a = plan_allowances(b, pending, 1000, TARGETS)
+    assert a["old"] == pytest.approx(162.0)
+
+
+def test_image_encode_that_does_not_fit_gets_nothing(cost):
+    b = StepBudget(cost)
+    b.begin_step(16)
+    b.charge(100.0)  # only ~238 ms left: a 288 ms encode can't fit
+    a = plan_allowances(
+        b, [PendingPrefill("J", "image", 900, 2316, 2304)], 1000, TARGETS
+    )
+    assert a["J"] == 0.0
+
+
+def test_exact_fit_is_not_lost_to_float_rounding(cost):
+    assert cost.prefill_tokens_within(cost.prefill_ms(3000)) == 3000
