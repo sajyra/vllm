@@ -147,6 +147,11 @@ class StepBudget:
         self._used_ms = self._overhead_ms
         return self.remaining_ms()
 
+    @property
+    def overhead_ms(self) -> float:
+        """The step's fixed cost plus its decodes."""
+        return self._overhead_ms
+
     def is_empty(self) -> bool:
         """True if nothing but the decodes has been charged this step."""
         return self._used_ms <= self._overhead_ms
@@ -266,13 +271,23 @@ def plan_allowances(
     """
     cost = budget.cost
     limit, used = budget.limit_ms, budget.used_ms
+    # An image's encode "fits no step" if it can't fit even when the step holds
+    # nothing but its decodes.
+    empty_step_ms = limit - budget.overhead_ms
     allowance: dict[str, float] = {}
     for p in prefill_order(pending, now_ms, cost, ttft_target_ms, aging_factor):
         left = max(0.0, limit - used)
         encode = cost.encode_ms(p.remaining_encoder_tokens)
         full = cost.prefill_ms(p.remaining_prompt_tokens) + encode
         if p.remaining_encoder_tokens and left < encode + cost.prefill_ms(1):
-            give = 0.0
+            nothing_else = budget.is_empty() and used == budget.used_ms
+            if nothing_else and empty_step_ms < encode + cost.prefill_ms(1):
+                # Its encode fits no step at all, and it's first in line: give
+                # it the step, so the scheduler runs it alone rather than never
+                # (aging guarantees it reaches the front).
+                give = left
+            else:
+                give = 0.0
         else:
             give = min(full, left)
         allowance[p.req_id] = give

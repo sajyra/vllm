@@ -276,6 +276,23 @@ def test_image_larger_than_any_step_still_runs(monkeypatch, with_text):
     assert img.num_computed_tokens >= img.num_prompt_tokens
 
 
+@pytest.mark.parametrize("scale", [1.0, 1.25])
+def test_large_image_finishes_alone_at_any_safety_scale(monkeypatch, scale):
+    """Regression: with the scale raised (as feedback does under load), a 1344 px
+    encode no longer fits a 350 ms step. Once its first text tokens are done it
+    is an in-progress prefill, and it must still run alone rather than wait."""
+    s = make_scheduler(time_budget_ms=350)
+    s.time_budget.cost.scale = scale
+    clock = Clock(monkeypatch, s)
+    img = add(s, clock, "img", 2331, image_offset=15)
+    for _ in range(10):
+        run_step(s)
+        clock.advance_ms(350)
+        if img.num_computed_tokens >= img.num_prompt_tokens:
+            break
+    assert img.num_computed_tokens >= img.num_prompt_tokens
+
+
 # --- 4. feedback -----------------------------------------------------------------
 
 

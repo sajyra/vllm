@@ -271,3 +271,26 @@ def test_image_encode_that_does_not_fit_gets_nothing(cost):
 
 def test_exact_fit_is_not_lost_to_float_rounding(cost):
     assert cost.prefill_tokens_within(cost.prefill_ms(3000)) == 3000
+
+
+def test_oversized_image_first_in_line_gets_the_step(cost):
+    # With the safety scale raised, a 1344 px encode no longer fits any step.
+    cost.scale = 1.25
+    b = StepBudget(cost)
+    b.begin_step(16)
+    pending = [PendingPrefill("big", "image", 0, 2316, 2304)]
+    assert plan_allowances(b, pending, 1000, TARGETS)["big"] == pytest.approx(
+        b.remaining_ms()
+    )
+
+
+def test_oversized_image_behind_urgent_text_waits_its_turn(cost):
+    cost.scale = 1.25
+    b = StepBudget(cost)
+    b.begin_step(16)
+    pending = [
+        PendingPrefill("big", "image", 900, 2316, 2304),
+        PendingPrefill("T", "text", 600, 500, 0),  # less slack: goes first
+    ]
+    a = plan_allowances(b, pending, 1000, TARGETS)
+    assert a["T"] > 0 and a["big"] == 0.0
