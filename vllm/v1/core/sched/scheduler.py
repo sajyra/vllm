@@ -2985,9 +2985,12 @@ class Scheduler(SchedulerInterface):
         ):
             # The image doesn't fit even in a step with nothing else in it.
             # Run it alone rather than never: an item that fits no step would
-            # otherwise wait forever.
-            first_item = min(encoder_inputs, key=lambda i: mm[i].mm_position.offset)
-            n = min(num_new_tokens, mm[first_item].mm_position.length)
+            # otherwise wait forever. Reaching one token into it is enough to
+            # encode it; its other tokens then prefill from the encoder cache.
+            after_encode_ms = self.time_budget.remaining_ms() - cost.encode_ms(
+                encoder_tokens
+            )
+            n = min(num_new_tokens, max(1, cost.prefill_tokens_within(after_encode_ms)))
             encode = True
 
         # Keep only multimodal items that the trimmed chunk still reaches.
@@ -3045,7 +3048,12 @@ class Scheduler(SchedulerInterface):
         return self.scheduler_config.time_budget_ttft_ms[kind]
 
     def _waited_ms(self, request: Request) -> float:
-        return 1000.0 * (time.time() - request.arrival_time)
+        return 1000.0 * (self._now() - request.arrival_time)
+
+    def _now(self) -> float:
+        """Wall-clock time, comparable with `Request.arrival_time`. Tests
+        replace it with a simulated clock."""
+        return time.time()
 
     def _reorder_waiting_by_slack(self) -> None:
         """Order plain waiting requests by TTFT slack, with aging.
@@ -3067,7 +3075,7 @@ class Scheduler(SchedulerInterface):
         ]
         if len(slots) < 2:
             return
-        now_ms = 1000.0 * time.time()
+        now_ms = 1000.0 * self._now()
         pending = [
             PendingPrefill(
                 req_id=str(i),
