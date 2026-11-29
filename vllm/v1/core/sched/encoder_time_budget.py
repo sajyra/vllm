@@ -258,29 +258,40 @@ def prefill_order(
     cost: StepCostModel,
     ttft_target_ms: Mapping[str, float],
     aging_factor: float = 2.0,
+    quick_ms: float = 25.0,
 ) -> list[PendingPrefill]:
     """The order in which the scheduler should try pending prefills.
 
-    Three groups, in this order:
+    Four groups, in this order:
       1. aged: waited more than aging_factor x its target. Oldest first. The
          starvation guard: whatever else arrives, these get served.
-      2. on time: slack >= 0. Least slack first (most urgent), ties by arrival.
-      3. late: slack < 0 but not yet aged. Least slack first. They have
+      2. quick: on time, and all remaining work costs <= quick_ms. Cheapest
+         first. A short prompt gets its first token at the end of this step
+         for a few ms; behind a queue of images it would wait several long
+         steps. It barely delays anyone else.
+      3. on time: slack >= 0. Least slack first (most urgent), ties by arrival.
+      4. late: slack < 0 but not yet aged. Least slack first. They have
          already missed, so they go after everyone who can still make it;
          if they keep waiting they become aged.
     """
-    aged, on_time, late = [], [], []
+    aged, quick, on_time, late = [], [], [], []
     for p in pending:
         target = ttft_target_ms[p.kind]
         if now_ms - p.arrival_ms > aging_factor * target:
             aged.append(p)
             continue
         slack = ttft_slack_ms(p, now_ms, cost, target)
-        (on_time if slack >= 0 else late).append((slack, p.arrival_ms, p))
+        work = cost.prefill_ms(p.remaining_prompt_tokens) + cost.encode_ms(
+            p.remaining_encoder_tokens
+        )
+        if slack >= 0 and work <= quick_ms:
+            quick.append((work, p.arrival_ms, p))
+        else:
+            (on_time if slack >= 0 else late).append((slack, p.arrival_ms, p))
     aged.sort(key=lambda p: p.arrival_ms)
-    on_time.sort(key=lambda t: (t[0], t[1]))
-    late.sort(key=lambda t: (t[0], t[1]))
-    return aged + [p for *_, p in on_time] + [p for *_, p in late]
+    for group in (quick, on_time, late):
+        group.sort(key=lambda t: (t[0], t[1]))
+    return aged + [p for group in (quick, on_time, late) for *_, p in group]
 
 
 def plan_allowances(

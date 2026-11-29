@@ -344,3 +344,38 @@ def test_plan_short_for_text_long_once_an_image_is_in(cost):
     )
     assert with_image["img"] == pytest.approx(350 - 12.08)  # encode + chunk
     assert with_image["T"] == 0.0
+
+
+# --- cheap requests first (v3.1) ----------------------------------------------
+
+
+def test_short_prompt_goes_ahead_of_images_with_less_slack(cost):
+    imgs = [PendingPrefill(f"i{k}", "image", 200 + k, 1051, 1024) for k in range(3)]
+    txt = PendingPrefill("t", "text", 1000, 40, 0)  # 3.6 ms of work
+    order = prefill_order([*imgs, txt], 1000, cost, TARGETS)
+    assert order[0].req_id == "t"
+
+
+def test_quick_rule_off_restores_slack_order(cost):
+    imgs = [PendingPrefill("i", "image", 200, 1051, 1024)]
+    txt = PendingPrefill("t", "text", 1000, 40, 0)
+    order = prefill_order([*imgs, txt], 1000, cost, TARGETS, quick_ms=0.0)
+    assert [p.req_id for p in order] == ["i", "t"]
+
+
+def test_aged_still_beats_quick(cost):
+    old = PendingPrefill("old", "image", -2500, 1051, 1024)
+    txt = PendingPrefill("t", "text", 1000, 40, 0)
+    assert prefill_order([txt, old], 1000, cost, TARGETS)[0].req_id == "old"
+
+
+def test_plan_fits_short_prompt_before_a_long_image_step(cost):
+    b = StepBudget(cost, target_ms=350, short_target_ms=150)
+    b.begin_step(16)
+    pending = [
+        PendingPrefill("img", "image", 200, 2331, 2304),
+        PendingPrefill("t", "text", 1000, 40, 0),
+    ]
+    a = plan_allowances(b, pending, 1000, TARGETS)
+    assert a["t"] == pytest.approx(cost.prefill_ms(40))
+    assert a["img"] > 0  # the image still gets its long step

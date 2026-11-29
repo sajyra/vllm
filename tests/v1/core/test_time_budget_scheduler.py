@@ -12,6 +12,7 @@ import math
 
 import pytest
 
+import vllm.v1.core.sched.encoder_time_budget as budget_module
 import vllm.v1.core.sched.scheduler as scheduler_module
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.v1.core.sched.encoder_time_budget import StepCostModel, prefill_order
@@ -256,6 +257,34 @@ def test_text_only_steps_stay_short_image_steps_may_run_long(monkeypatch):
     out, before = run_step(s)
     assert "img" in out.scheduled_encoder_inputs
     assert 180 < composition_cost_ms(s, out, before) <= 350 + 1e-6
+
+
+# --- 2d. short prompts aren't queued behind long image steps (v3.1) -------------
+
+
+@pytest.mark.parametrize("quick", [True, False])
+def test_short_text_not_queued_behind_waiting_images(monkeypatch, quick):
+    """Several images waiting with less slack than a new short text prompt.
+    With the quick rule, the text prompt gets its first token in the next step;
+    without it (control), the images' long steps come first and it waits."""
+    if not quick:
+        no_quick = functools.partial(prefill_order, quick_ms=0.0)
+        monkeypatch.setattr(budget_module, "prefill_order", no_quick)
+        monkeypatch.setattr(scheduler_module, "prefill_order", no_quick)
+    s = make_scheduler(time_budget_ms=350, time_budget_short_ms=150)
+    clock = Clock(monkeypatch, s)
+    _start_decoders(s, clock)
+    for k in range(3):
+        img = add(s, clock, f"img{k}", 2331, image_offset=0)
+        img.arrival_time = clock.now - 0.8  # waited 0.8 s: ~400 ms of slack
+    txt = add(s, clock, "txt", 40)
+    out, _ = run_step(s)
+    if quick:
+        assert out.num_scheduled_tokens.get("txt") == 40
+    else:
+        assert "txt" not in out.num_scheduled_tokens
+    assert any(rid.startswith("img") for rid in out.scheduled_encoder_inputs)
+    assert txt.num_prompt_tokens == 40
 
 
 # --- 3. oversized image ----------------------------------------------------------
