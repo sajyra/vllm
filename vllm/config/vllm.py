@@ -645,7 +645,11 @@ class VllmConfig:
             and envs.VLLM_ENABLE_V1_MULTIPROCESSING
         )
         worker_times = self.device_config.device_type == "cuda"
-        return frontend_logs and worker_returns_records and worker_times
+        # The scheduler's time budget learns from the same records.
+        time_budget = self.scheduler_config.time_budget_ms is not None
+        return (
+            (frontend_logs or time_budget) and worker_returns_records and worker_times
+        )
 
     @property
     def max_concurrent_batches(self) -> int:

@@ -208,6 +208,8 @@ class SchedulerIterationDetails:
     num_encoder_inputs: int = 0
     num_encoder_output_tokens: int = 0
     is_dummy: bool = False
+    # The scheduler's predicted GPU time (ms), when the time budget is on.
+    predicted_ms: float | None = None
 
 
 KV_FETCH_WAITING_TO_START = "waiting_to_start"

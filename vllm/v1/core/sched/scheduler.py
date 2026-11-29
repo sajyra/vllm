@@ -45,6 +45,13 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.encoder_time_budget import (
+    PendingPrefill,
+    StepBudget,
+    StepCostModel,
+    fit_request,
+    prefill_order,
+)
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -402,6 +409,29 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
+        # Encoder-aware time budget: off unless `time_budget_ms` is set.
+        self.time_budget: StepBudget | None = None
+        if self.scheduler_config.time_budget_ms is not None:
+            unsupported = [
+                name
+                for name, used in (
+                    ("speculative decoding", self.num_spec_tokens > 0),
+                    ("pipeline parallelism", self.use_pp),
+                    ("encoder-decoder models", self.is_encoder_decoder),
+                    ("the priority policy", self.policy != SchedulingPolicy.FCFS),
+                )
+                if used
+            ]
+            if unsupported:
+                raise ValueError(
+                    "time_budget_ms does not support " + ", ".join(unsupported)
+                )
+            self.time_budget = StepBudget(
+                StepCostModel(**self.scheduler_config.time_budget_cost),
+                target_ms=self.scheduler_config.time_budget_ms,
+            )
+        # Predicted cost charged per request this step, refunded on preemption.
+        self._time_charged: dict[str, float] = {}
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -718,9 +748,14 @@ class Scheduler(SchedulerInterface):
 
         iteration_details = None
         if (
-            self.collect_stats
-            and self.observability_config.enable_logging_iteration_details
-        ) or self.vllm_config.profiler_config.profiler is not None:
+            (
+                self.collect_stats
+                and self.observability_config.enable_logging_iteration_details
+            )
+            or self.vllm_config.profiler_config.profiler is not None
+            # The time budget sends its prediction to the GPU timer in these.
+            or self.time_budget is not None
+        ):
             iteration_details = IterationDetails()
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
@@ -752,6 +787,13 @@ class Scheduler(SchedulerInterface):
 
         self.kv_cache_manager.new_step_starts()
 
+        if self.time_budget is not None:
+            # Every running decode gets a token this step: charge them first.
+            self._time_charged.clear()
+            self.time_budget.begin_step(
+                sum(1 for r in self.running if not r.is_prefill_chunk)
+            )
+
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
         defer_prefills = (
@@ -781,6 +823,7 @@ class Scheduler(SchedulerInterface):
             request = self.running[req_index]
             if input_budget <= draft_slots:
                 break
+            time_cost_ms: float | None = None
 
             if (
                 request.num_output_placeholders > 0
@@ -867,6 +910,25 @@ class Scheduler(SchedulerInterface):
                     shift_computed_tokens=self.num_prefill_lookahead,
                 )
 
+            if self.time_budget is not None and request.is_prefill_chunk:
+                (
+                    num_new_tokens,
+                    encoder_inputs_to_schedule,
+                    external_load_encoder_input,
+                    duplicate_encoder_inputs,
+                    new_encoder_compute_budget,
+                    time_cost_ms,
+                ) = self._fit_time_budget(
+                    request,
+                    request.num_computed_tokens,
+                    num_new_tokens,
+                    encoder_inputs_to_schedule,
+                    external_load_encoder_input,
+                    duplicate_encoder_inputs,
+                    encoder_compute_budget,
+                    new_encoder_compute_budget,
+                )
+
             # Multi-module MTP: avoid ending a prefill chunk within
             # num_prefill_lookahead of the prefill end.
             num_new_tokens = self._reserve_prefill_lookahead(
@@ -936,6 +998,10 @@ class Scheduler(SchedulerInterface):
                             preempted_req_id = preempted_req.request_id
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
+                            if self.time_budget is not None:
+                                self.time_budget.refund(
+                                    self._time_charged.pop(preempted_req_id, 0.0)
+                                )
                             token_budget += restored
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
@@ -991,6 +1057,8 @@ class Scheduler(SchedulerInterface):
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
+            if time_cost_ms is not None:
+                self._charge_time(request, num_new_tokens, time_cost_ms)
             drafts_needed = drafts_needed or not self._drafts_unused(
                 request, request.num_computed_tokens, num_new_tokens
             )
@@ -1039,7 +1107,9 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
-            if self.cache_aware_window and not defer_prefills:
+            if self.time_budget is not None:
+                self._reorder_waiting_by_slack()
+            elif self.cache_aware_window and not defer_prefills:
                 self._reorder_waiting_by_cached_prefix()
 
             step_skipped_waiting: deque[Request] = deque()
@@ -1097,6 +1167,7 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+                time_cost_ms = None
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -1427,6 +1498,25 @@ class Scheduler(SchedulerInterface):
                             shift_computed_tokens=self.num_prefill_lookahead,
                         )
 
+                    if self.time_budget is not None:
+                        (
+                            num_new_tokens,
+                            encoder_inputs_to_schedule,
+                            external_load_encoder_input,
+                            duplicate_encoder_inputs,
+                            new_encoder_compute_budget,
+                            time_cost_ms,
+                        ) = self._fit_time_budget(
+                            request,
+                            num_computed_tokens,
+                            num_new_tokens,
+                            encoder_inputs_to_schedule,
+                            external_load_encoder_input,
+                            duplicate_encoder_inputs,
+                            encoder_compute_budget,
+                            new_encoder_compute_budget,
+                        )
+
                     # Multi-module MTP: avoid ending a prefill chunk within
                     # num_prefill_lookahead of the prefill end.
                     num_new_tokens = self._reserve_prefill_lookahead(
@@ -1621,6 +1711,10 @@ class Scheduler(SchedulerInterface):
                 token_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
+                if time_cost_ms is not None:
+                    self._charge_time(
+                        request, num_new_tokens, time_cost_ms, num_computed_tokens
+                    )
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
                 drafts_needed = drafts_needed or not self._drafts_unused(
@@ -1716,6 +1810,8 @@ class Scheduler(SchedulerInterface):
             iteration_details.num_encoder_output_tokens = (
                 self.max_num_encoder_input_tokens - encoder_compute_budget
             )
+            if self.time_budget is not None:
+                iteration_details.predicted_ms = self.time_budget.predicted_ms()
 
         # Mamba boundary states must be handed off with exact block ids;
         # they cannot be reconstructed from a connector's append-only block
@@ -2336,6 +2432,11 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        if self.time_budget is not None:
+            # GPU-timed steps that finished, each with the scheduler's prediction.
+            for record in model_runner_output.iteration_records:
+                if not record.is_dummy:
+                    self.time_budget.observe(record.predicted_ms, record.elapsed_ms)
         sampled_token_ids = model_runner_output.sampled_token_ids
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
@@ -2839,6 +2940,164 @@ class Scheduler(SchedulerInterface):
             self.async_kv_waiting.add_request(request)
         else:
             self.waiting.add_request(request)
+
+    def _fit_time_budget(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        num_new_tokens: int,
+        encoder_inputs: list[int] | None,
+        external_inputs: list[int],
+        duplicate_inputs: list[int],
+        encoder_compute_budget: int,
+        new_encoder_compute_budget: int,
+    ) -> tuple[int, list[int] | None, list[int], list[int], int, float]:
+        """Trim a request's chunk to the time left in this step.
+
+        Runs after `_try_schedule_encoder_inputs`, so `encoder_inputs` are the
+        images this chunk reaches that still need encoding. Their encode is
+        all-or-nothing: if it doesn't fit, the chunk stops before the first of
+        them. Returns the trimmed values and the chunk's predicted cost.
+        """
+        assert self.time_budget is not None
+        cost = self.time_budget.cost
+        mm = request.mm_features
+        if encoder_inputs:
+            first = min(mm[i].mm_position.offset for i in encoder_inputs)
+            image_start: int | None = max(0, first - num_computed_tokens)
+            encoder_tokens = sum(
+                request.get_num_encoder_embeds(i) for i in encoder_inputs
+            )
+        else:
+            image_start, encoder_tokens = None, 0
+        n, encode = fit_request(
+            self.time_budget.remaining_ms(),
+            num_new_tokens,
+            image_start,
+            encoder_tokens,
+            cost,
+        )
+        if (
+            encoder_inputs
+            and not encode
+            and image_start == 0
+            and self.time_budget.is_empty()
+        ):
+            # The image doesn't fit even in a step with nothing else in it.
+            # Run it alone rather than never: an item that fits no step would
+            # otherwise wait forever.
+            first_item = min(encoder_inputs, key=lambda i: mm[i].mm_position.offset)
+            n = min(num_new_tokens, mm[first_item].mm_position.length)
+            encode = True
+
+        # Keep only multimodal items that the trimmed chunk still reaches.
+        end = num_computed_tokens + n
+
+        def reached(i: int) -> bool:
+            return mm[i].mm_position.offset < end
+
+        kept = [i for i in encoder_inputs or [] if encode and reached(i)]
+        dropped = sum(
+            request.get_num_encoder_embeds(i)
+            for i in encoder_inputs or []
+            if i not in kept
+        )
+        kept_tokens = sum(request.get_num_encoder_embeds(i) for i in kept)
+        return (
+            n,
+            kept if encoder_inputs is not None else None,
+            [i for i in external_inputs if reached(i)],
+            [i for i in duplicate_inputs if reached(i)],
+            min(encoder_compute_budget, new_encoder_compute_budget + dropped),
+            cost.prefill_ms(n) + cost.encode_ms(kept_tokens),
+        )
+
+    def _charge_time(
+        self,
+        request: Request,
+        num_new_tokens: int,
+        cost_ms: float,
+        num_computed_tokens: int | None = None,
+    ) -> None:
+        """Charge an admitted chunk; cap the step if it delivers a first token."""
+        assert self.time_budget is not None
+        self.time_budget.charge(cost_ms)
+        self._time_charged[request.request_id] = (
+            self._time_charged.get(request.request_id, 0.0) + cost_ms
+        )
+        computed = (
+            request.num_computed_tokens
+            if num_computed_tokens is None
+            else num_computed_tokens
+        )
+        if request.num_output_tokens == 0 and computed + num_new_tokens >= (
+            request.num_tokens
+        ):
+            # This chunk finishes the prompt, so the request's first token comes
+            # at the end of this step: the step must end before its TTFT target.
+            # Requests that will miss anyway don't shrink the step.
+            deadline = self._ttft_target_ms(request) - self._waited_ms(request)
+            if deadline >= self.time_budget.predicted_ms():
+                self.time_budget.cap(deadline)
+
+    def _ttft_target_ms(self, request: Request) -> float:
+        kind = "image" if request.has_encoder_inputs else "text"
+        return self.scheduler_config.time_budget_ttft_ms[kind]
+
+    def _waited_ms(self, request: Request) -> float:
+        return 1000.0 * (time.time() - request.arrival_time)
+
+    def _reorder_waiting_by_slack(self) -> None:
+        """Order plain waiting requests by TTFT slack, with aging.
+
+        Like `_reorder_waiting_by_cached_prefix`, only slots held by waiting
+        requests that have computed nothing yet are permuted; anything else
+        keeps its position. The window is bounded so a long queue costs a
+        bounded amount of work per step.
+        """
+        assert self.time_budget is not None
+        if len(self.waiting) < 2:
+            return
+        head = list(itertools.islice(self.waiting, 256))
+        slots = [
+            i
+            for i, request in enumerate(head)
+            if request.status == RequestStatus.WAITING
+            and not request.num_computed_tokens
+        ]
+        if len(slots) < 2:
+            return
+        now_ms = 1000.0 * time.time()
+        pending = [
+            PendingPrefill(
+                req_id=str(i),
+                kind="image" if head[i].has_encoder_inputs else "text",
+                arrival_ms=1000.0 * head[i].arrival_time,
+                remaining_prompt_tokens=head[i].num_tokens,
+                remaining_encoder_tokens=sum(
+                    head[i].get_num_encoder_embeds(j)
+                    for j in range(len(head[i].mm_features or []))
+                ),
+            )
+            for i in slots
+        ]
+        order = [
+            int(p.req_id)
+            for p in prefill_order(
+                pending,
+                now_ms,
+                self.time_budget.cost,
+                self.scheduler_config.time_budget_ttft_ms,
+            )
+        ]
+        if order == slots:
+            return
+        reordered = list(head)
+        for slot, source in zip(slots, order):
+            reordered[slot] = head[source]
+        self.waiting.remove_requests(head)
+        for request in reversed(reordered):
+            self.waiting.prepend_request(request)
 
     def _reorder_waiting_by_cached_prefix(self) -> None:
         """Move waiting requests with a cached prefix to the front of the window.

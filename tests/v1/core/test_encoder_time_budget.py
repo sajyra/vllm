@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Unit tests for the encoder-aware time budget (no GPU, no scheduler)."""
+
+import pytest
+
+from vllm.v1.core.sched.encoder_time_budget import (
+    PendingPrefill,
+    StepBudget,
+    StepCostModel,
+    fit_request,
+    prefill_order,
+    ttft_slack_ms,
+)
+
+TARGETS = {"text": 500.0, "image": 1500.0}
+
+
+@pytest.fixture
+def cost() -> StepCostModel:
+    # 10 ms + 0.13/decode + 0.09/prefill token + 0.125/encoder token
+    return StepCostModel()
+
+
+# --- fit_request -------------------------------------------------------------
+
+
+def test_text_fills_remaining_time(cost):
+    assert fit_request(150.0, 2000, None, 0, cost) == (1666, False)
+
+
+def test_text_capped_at_what_request_wants(cost):
+    assert fit_request(150.0, 100, None, 0, cost) == (100, False)
+
+
+def test_tiny_chunk_skipped(cost):
+    assert fit_request(1.0, 2000, None, 0, cost) == (0, False)
+
+
+def test_no_time_or_no_tokens(cost):
+    assert fit_request(0.0, 100, None, 0, cost) == (0, False)
+    assert fit_request(100.0, 0, None, 0, cost) == (0, False)
+
+
+def test_image_that_does_not_fit_stops_before_image(cost):
+    # 1344 px encode is 288 ms > 150 ms: only the 15 text tokens before it,
+    # even though 15 < min_chunk, because they reach the image.
+    assert fit_request(150.0, 2331, 15, 2304, cost) == (15, False)
+
+
+def test_image_at_offset_zero_that_does_not_fit_is_skipped(cost):
+    assert fit_request(150.0, 2331, 0, 2304, cost) == (0, False)
+
+
+def test_image_that_fits_is_encoded_with_chunk(cost):
+    n, encode = fit_request(340.0, 2331, 15, 2304, cost)
+    assert encode and n == 577  # (340 - 288) / 0.09
+
+
+def test_never_encode_without_reaching_the_image(cost):
+    # Room for the encode plus exactly the text before the image: the chunk
+    # would end at the image, so encoding would buy nothing this step.
+    remaining = cost.encode_ms(2304) + cost.prefill_ms(15) + 0.01
+    n, encode = fit_request(remaining, 2331, 15, 2304, cost)
+    assert not encode and n == 15
+
+
+def test_small_image_whole_request_fits(cost):
+    assert fit_request(100.0, 283, 15, 256, cost) == (283, True)
+
+
+def test_scale_makes_everything_cost_more():
+    c = StepCostModel(scale=2.0)
+    assert fit_request(150.0, 2000, None, 0, c) == (833, False)
+
+
+# --- StepBudget --------------------------------------------------------------
+
+
+def test_budget_is_target_minus_overhead(cost):
+    b = StepBudget(cost)
+    assert b.begin_step(16, [0.0] * 16) == pytest.approx(350 - 10 - 16 * 0.13)
+
+
+def test_straggler_decode_caps_the_step(cost):
+    b = StepBudget(cost)
+    # A decode resuming after preemption has waited 300 ms: step <= 100 ms.
+    assert b.begin_step(16, [0.0] * 15 + [300.0]) == pytest.approx(100 - 12.08)
+
+
+def test_budget_never_negative(cost):
+    b = StepBudget(cost)
+    assert b.begin_step(16, [500.0]) == 0.0
+
+
+def test_charge_refund_cap(cost):
+    b = StepBudget(cost)
+    left = b.begin_step(0, [])
+    b.charge(100.0)
+    assert b.remaining_ms() == pytest.approx(left - 100)
+    b.refund(100.0)
+    assert b.remaining_ms() == pytest.approx(left)
+    b.cap(50.0)
+    assert b.remaining_ms() == pytest.approx(40.0)  # 50 limit - 10 fixed
+
+
+def test_overrun_raises_scale_underrun_lowers_it(cost):
+    b = StepBudget(cost)
+    b.observe(312.0, 330.0)
+    assert cost.scale == pytest.approx(1.10)
+    b.observe(343.0, 320.0)
+    assert cost.scale == pytest.approx(1.09)
+
+
+def test_scale_bounds(cost):
+    b = StepBudget(cost)
+    for _ in range(50):
+        b.observe(300.0, 10_000.0)
+    assert cost.scale == StepBudget.SCALE_MAX
+    for _ in range(500):
+        b.observe(300.0, 1.0)
+    assert cost.scale == 1.0
+
+
+def test_small_steps_do_not_move_scale(cost):
+    b = StepBudget(cost)
+    b.observe(12.0, 100.0)  # decode-only step
+    assert cost.scale == 1.0
+
+
+def test_missing_prediction_or_measurement_ignored(cost):
+    b = StepBudget(cost)
+    b.observe(None, 500.0)  # step scheduled with the budget off
+    b.observe(300.0, None)  # worker didn't time it
+    assert cost.scale == 1.0
+
+
+def test_is_empty_until_something_beyond_decodes_is_charged(cost):
+    b = StepBudget(cost)
+    b.begin_step(16)
+    assert b.is_empty()
+    b.charge(1.0)
+    assert not b.is_empty()
+
+
+def test_predicted_ms_tracks_charges(cost):
+    b = StepBudget(cost)
+    b.begin_step(16)
+    b.charge(cost.encode_ms(2304))
+    assert b.predicted_ms() == pytest.approx(12.08 + 288.0)
+
+
+# --- prefill_order -----------------------------------------------------------
+
+
+def _ids(order):
+    return [p.req_id for p in order]
+
+
+def test_example_order(cost):
+    reqs = [
+        PendingPrefill("R1", "text", 700, 500, 0),
+        PendingPrefill("R2", "image", 0, 2331, 2304),
+        PendingPrefill("R3", "image", -2500, 1051, 1024),
+        PendingPrefill("R4", "text", 950, 3000, 0),
+        PendingPrefill("R5", "text", 300, 200, 0),
+    ]
+    assert _ids(prefill_order(reqs, 1000, cost, TARGETS)) == [
+        "R3",
+        "R2",
+        "R1",
+        "R4",
+        "R5",
+    ]
+
+
+def test_late_request_ages_to_front(cost):
+    late = PendingPrefill("late", "text", 300, 200, 0)
+    fresh = PendingPrefill("fresh", "text", 990, 10, 0)
+    assert _ids(prefill_order([late, fresh], 1000, cost, TARGETS)) == ["fresh", "late"]
+    # 1,000 ms after arriving (2 x 500 ms) it jumps ahead of everything.
+    assert _ids(prefill_order([late, fresh], 1301, cost, TARGETS)) == ["late", "fresh"]
+
+
+def test_aged_oldest_first(cost):
+    a = PendingPrefill("a", "image", -5000, 100, 0)
+    b = PendingPrefill("b", "text", -1000, 100, 0)
+    assert _ids(prefill_order([b, a], 1000, cost, TARGETS)) == ["a", "b"]
+
+
+def test_ties_by_arrival(cost):
+    a = PendingPrefill("a", "text", 100, 100, 0)
+    b = PendingPrefill("b", "text", 100, 100, 0)
+    c = PendingPrefill("c", "text", 50, 100, 0)  # waited longer: less slack
+    assert _ids(prefill_order([a, b, c], 200, cost, TARGETS)) == ["c", "a", "b"]
+
+
+def test_images_yield_to_text_early_then_move_up(cost):
+    img = PendingPrefill("img", "image", 0, 1051, 1024)
+    txt = PendingPrefill("txt", "text", 0, 1000, 0)
+    assert _ids(prefill_order([img, txt], 100, cost, TARGETS)) == ["txt", "img"]
+    # Each new text request arrives with more slack than the waiting image has left.
+    newer = PendingPrefill("new", "text", 1200, 1000, 0)
+    assert _ids(prefill_order([img, newer], 1200, cost, TARGETS)) == ["img", "new"]
+
+
+def test_slack_value(cost):
+    p = PendingPrefill("R2", "image", 0, 2331, 2304)
+    assert ttft_slack_ms(p, 1000, cost, 1500) == pytest.approx(1500 - 1000 - 497.79)

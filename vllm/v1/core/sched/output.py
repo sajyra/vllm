@@ -201,6 +201,8 @@ class IterationDetails:
     num_decode_tokens: int = 0
     num_encoder_inputs: int = 0
     num_encoder_output_tokens: int = 0
+    # Predicted GPU time of the step (ms), set when the time budget is on.
+    predicted_ms: float | None = None
 
     # Temporary aliases for existing EngineCore and worker profiler consumers.
     @property

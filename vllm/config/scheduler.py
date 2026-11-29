@@ -205,6 +205,35 @@ class SchedulerConfig:
     Does not change `max_num_encoder_input_tokens`, which also sizes
     encoder-decoder cross-attention."""
 
+    time_budget_ms: float | None = Field(default=None, gt=0)
+    """Per-step time budget in milliseconds for the encoder-aware scheduler,
+    or None (the default) to schedule by token budget only.
+
+    When set, each step is filled up to this predicted GPU time instead of
+    only up to `max_num_batched_tokens`: prompt tokens and image encodes are
+    charged from `time_budget_cost`, image encodes are admitted all-or-nothing,
+    and pending prefills are ordered by TTFT slack with aging. The token
+    budget still applies as an outer limit."""
+
+    time_budget_cost: dict[str, float] = Field(
+        default_factory=lambda: {
+            "fixed_ms": 10.0,
+            "per_decode_ms": 0.130,
+            "per_prefill_token_ms": 0.090,
+            "per_encoder_token_ms": 0.125,
+        }
+    )
+    """Coefficients of the step-time cost model used by `time_budget_ms`, in
+    milliseconds. Hardware- and model-specific; the defaults were fitted for
+    Qwen2.5-VL-3B on an RTX 3090."""
+
+    time_budget_ttft_ms: dict[str, float] = Field(
+        default_factory=lambda: {"text": 500.0, "image": 1500.0}
+    )
+    """Time-to-first-token targets by request kind, used by `time_budget_ms`
+    to order pending prefills by slack. A request that has waited twice its
+    target is served first (starvation guard)."""
+
     policy: SchedulerPolicy = "fcfs"
     """The scheduling policy to use:
 
@@ -365,6 +394,9 @@ class SchedulerConfig:
             "max_num_encoder_input_tokens",
             "encoder_cache_size",
             "encoder_compute_budget",
+            "time_budget_ms",
+            "time_budget_cost",
+            "time_budget_ttft_ms",
             "policy",
             "disable_chunked_mm_input",
             "scheduler_cls",
