@@ -695,6 +695,7 @@ class EngineArgs:
     encoder_cache_size: int | None = None
     encoder_compute_budget: int | None = None
     time_budget_ms: float | None = SchedulerConfig.time_budget_ms
+    time_budget_short_ms: float | None = SchedulerConfig.time_budget_short_ms
     time_budget_cost: dict[str, float] = get_field(SchedulerConfig, "time_budget_cost")
     time_budget_ttft_ms: dict[str, float] = get_field(
         SchedulerConfig, "time_budget_ttft_ms"
@@ -1802,6 +1803,9 @@ class EngineArgs:
             "--time-budget-ms", **scheduler_kwargs["time_budget_ms"]
         )
         scheduler_group.add_argument(
+            "--time-budget-short-ms", **scheduler_kwargs["time_budget_short_ms"]
+        )
+        scheduler_group.add_argument(
             "--time-budget-cost", **scheduler_kwargs["time_budget_cost"]
         )
         scheduler_group.add_argument(
@@ -2704,6 +2708,7 @@ class EngineArgs:
             encoder_cache_size=self.encoder_cache_size,
             encoder_compute_budget=self.encoder_compute_budget,
             time_budget_ms=self.time_budget_ms,
+            time_budget_short_ms=self.time_budget_short_ms,
             time_budget_cost=self.time_budget_cost,
             time_budget_ttft_ms=self.time_budget_ttft_ms,
             is_multimodal_model=model_config.is_multimodal_model,

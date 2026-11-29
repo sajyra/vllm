@@ -435,6 +435,7 @@ class Scheduler(SchedulerInterface):
             self.time_budget = StepBudget(
                 StepCostModel(**self.scheduler_config.time_budget_cost),
                 target_ms=self.scheduler_config.time_budget_ms,
+                short_target_ms=self.scheduler_config.time_budget_short_ms,
             )
         # Predicted cost charged per request this step, refunded on preemption.
         self._time_charged: dict[str, float] = {}
@@ -1074,7 +1075,12 @@ class Scheduler(SchedulerInterface):
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
             if time_cost_ms is not None:
-                self._charge_time(request, num_new_tokens, time_cost_ms)
+                self._charge_time(
+                    request,
+                    num_new_tokens,
+                    time_cost_ms,
+                    encodes=bool(encoder_inputs_to_schedule),
+                )
             drafts_needed = drafts_needed or not self._drafts_unused(
                 request, request.num_computed_tokens, num_new_tokens
             )
@@ -1729,7 +1735,11 @@ class Scheduler(SchedulerInterface):
                 request.status = RequestStatus.RUNNING
                 if time_cost_ms is not None:
                     self._charge_time(
-                        request, num_new_tokens, time_cost_ms, num_computed_tokens
+                        request,
+                        num_new_tokens,
+                        time_cost_ms,
+                        num_computed_tokens,
+                        encodes=bool(encoder_inputs_to_schedule),
                     )
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
@@ -2994,6 +3004,9 @@ class Scheduler(SchedulerInterface):
             image_start,
             encoder_tokens,
             cost,
+            remaining_encode_ms=min(
+                self.time_budget.remaining_encode_ms(), allowance_ms
+            ),
         )
         if (
             encoder_inputs
@@ -3006,7 +3019,7 @@ class Scheduler(SchedulerInterface):
             # Run it alone rather than never: an item that fits no step would
             # otherwise wait forever. Reaching one token into it is enough to
             # encode it; its other tokens then prefill from the encoder cache.
-            after_encode_ms = self.time_budget.remaining_ms() - cost.encode_ms(
+            after_encode_ms = self.time_budget.remaining_encode_ms() - cost.encode_ms(
                 encoder_tokens
             )
             n = min(num_new_tokens, max(1, cost.prefill_tokens_within(after_encode_ms)))
@@ -3040,9 +3053,13 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         cost_ms: float,
         num_computed_tokens: int | None = None,
+        encodes: bool = False,
     ) -> None:
         """Charge an admitted chunk; cap the step if it delivers a first token."""
         assert self.time_budget is not None
+        if encodes:
+            # An image encode can't be split, so this step may run long.
+            self.time_budget.allow_long_step()
         self.time_budget.charge(cost_ms)
         self._time_charged[request.request_id] = (
             self._time_charged.get(request.request_id, 0.0) + cost_ms

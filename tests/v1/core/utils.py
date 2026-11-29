@@ -100,6 +100,7 @@ def create_scheduler(
     speculative_config: SpeculativeConfig | None = None,
     encoder_cache_size: int | None = None,
     time_budget_ms: float | None = None,
+    time_budget_short_ms: float | None = None,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -152,6 +153,7 @@ def create_scheduler(
         watermark=0.0,
         policy=scheduling_policy,
         time_budget_ms=time_budget_ms,
+        time_budget_short_ms=time_budget_short_ms,
     )
     # Cache config, optionally force APC
     cache_config = CacheConfig(

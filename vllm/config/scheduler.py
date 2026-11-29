@@ -215,6 +215,14 @@ class SchedulerConfig:
     and pending prefills are ordered by TTFT slack with aging. The token
     budget still applies as an outer limit."""
 
+    time_budget_short_ms: float | None = Field(default=None, gt=0)
+    """Step time limit in milliseconds for steps without an image encode, or
+    None (the default) to use `time_budget_ms` for every step.
+
+    A request that arrives while a step runs waits for it to finish, so short
+    steps keep time to first token low. Steps that encode an image can't be
+    split and may run to `time_budget_ms`."""
+
     time_budget_cost: dict[str, float] = Field(
         default_factory=lambda: {
             "fixed_ms": 10.0,
@@ -395,6 +403,7 @@ class SchedulerConfig:
             "encoder_cache_size",
             "encoder_compute_budget",
             "time_budget_ms",
+            "time_budget_short_ms",
             "time_budget_cost",
             "time_budget_ttft_ms",
             "policy",

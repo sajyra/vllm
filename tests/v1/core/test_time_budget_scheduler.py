@@ -239,6 +239,25 @@ def test_in_progress_image_still_finishes_with_steady_text(monkeypatch):
     assert 350.0 * step <= 3000 + 2 * 350  # within its aging bound plus a step
 
 
+# --- 2c. two step lengths (v3) ---------------------------------------------------
+
+
+def test_text_only_steps_stay_short_image_steps_may_run_long(monkeypatch):
+    s = make_scheduler(time_budget_ms=350, time_budget_short_ms=180)
+    clock = Clock(monkeypatch, s)
+    add(s, clock, "txt", 3000)
+    out, before = run_step(s)
+    assert composition_cost_ms(s, out, before) <= 180 + 1e-6
+    assert 0 < out.num_scheduled_tokens["txt"] < 3000
+
+    s = make_scheduler(time_budget_ms=350, time_budget_short_ms=180)
+    clock = Clock(monkeypatch, s)
+    add(s, clock, "img", 2331, image_offset=15)
+    out, before = run_step(s)
+    assert "img" in out.scheduled_encoder_inputs
+    assert 180 < composition_cost_ms(s, out, before) <= 350 + 1e-6
+
+
 # --- 3. oversized image ----------------------------------------------------------
 
 

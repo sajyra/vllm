@@ -8,6 +8,7 @@ how much work fits in one step, measured in predicted milliseconds instead of
 tokens, with image encodes priced separately from prompt tokens.
 """
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -55,6 +56,7 @@ def fit_request(
     image_encoder_tokens: int,
     cost: StepCostModel,
     min_chunk: int = 16,
+    remaining_encode_ms: float | None = None,
 ) -> tuple[int, bool]:
     """How much of one request fits in the time left in this step.
 
@@ -67,18 +69,22 @@ def fit_request(
         cost: the step cost model (safety scale already inside).
         min_chunk: smallest chunk worth a step, unless it reaches the image
             or the end of what the request wants.
+        remaining_encode_ms: time free if this step encodes an image (a step
+            with an encode may run longer); defaults to `remaining_ms`.
 
     Returns:
         (tokens_to_schedule, encode_image_this_step).
 
     """
-    if num_new_tokens <= 0 or remaining_ms <= 0:
+    if remaining_encode_ms is None:
+        remaining_encode_ms = remaining_ms
+    if num_new_tokens <= 0 or max(remaining_ms, remaining_encode_ms) <= 0:
         return 0, False
 
     if image_start is not None:
         # The encode is all-or-nothing: either the whole image is encoded in
         # this step or none of it.
-        after_encode_ms = remaining_ms - cost.encode_ms(image_encoder_tokens)
+        after_encode_ms = remaining_encode_ms - cost.encode_ms(image_encoder_tokens)
         n = min(num_new_tokens, cost.prefill_tokens_within(after_encode_ms))
         if n > image_start:
             # The chunk reaches into the image, so the encode buys progress.
@@ -99,7 +105,12 @@ def fit_request(
 class StepBudget:
     """One step's time budget, and the feedback that keeps predictions honest.
 
-    Per step: begin_step() sets the limit and charges the decodes, the
+    Two step lengths: a step is held to `short_target_ms` (so a request that
+    arrives while it runs doesn't wait long), and may run to `target_ms` only
+    once an image encode is admitted (allow_long_step), since an encode can't
+    be split. With `short_target_ms` None both are `target_ms`.
+
+    Per step: begin_step() sets the limits and charges the decodes, the
     scheduler charge()s each item it admits (and may cap() the limit for an
     urgent request or refund() a preempted one), then predicted_ms() is
     attached to the step's iteration details. The worker times the step on
@@ -120,11 +131,18 @@ class StepBudget:
         cost: StepCostModel,
         target_ms: float = 350.0,
         gap_slo_ms: float = 400.0,
+        short_target_ms: float | None = None,
     ) -> None:
         self.cost = cost
         self.target_ms = target_ms
         self.gap_slo_ms = gap_slo_ms
-        self._limit_ms = 0.0
+        self.short_target_ms = (
+            target_ms if short_target_ms is None else min(short_target_ms, target_ms)
+        )
+        self._long_ms = 0.0  # limit for a step with an image encode
+        self._short_ms = 0.0  # limit otherwise
+        self._cap_ms = math.inf  # from admitted requests' TTFT deadlines
+        self._long_on = False
         self._used_ms = 0.0
         self._overhead_ms = 0.0
 
@@ -142,7 +160,10 @@ class StepBudget:
         of those breaks the gap SLO.
         """
         oldest = max(ms_since_last_token or [], default=0.0)
-        self._limit_ms = max(0.0, min(self.target_ms, self.gap_slo_ms - oldest))
+        self._long_ms = max(0.0, min(self.target_ms, self.gap_slo_ms - oldest))
+        self._short_ms = min(self.short_target_ms, self._long_ms)
+        self._cap_ms = math.inf
+        self._long_on = False
         self._overhead_ms = self.cost.step_overhead_ms(num_decodes)
         self._used_ms = self._overhead_ms
         return self.remaining_ms()
@@ -157,11 +178,25 @@ class StepBudget:
         return self._used_ms <= self._overhead_ms
 
     def remaining_ms(self) -> float:
-        return max(0.0, self._limit_ms - self._used_ms)
+        """Time left for work that doesn't need a long step."""
+        return max(0.0, self.limit_ms - self._used_ms)
+
+    def remaining_encode_ms(self) -> float:
+        """Time left for work that includes an image encode."""
+        return max(0.0, min(self._long_ms, self._cap_ms) - self._used_ms)
+
+    def allow_long_step(self) -> None:
+        """An encode was admitted: the step may run to the long limit."""
+        self._long_on = True
 
     @property
     def limit_ms(self) -> float:
-        return self._limit_ms
+        base = self._long_ms if self._long_on else self._short_ms
+        return min(base, self._cap_ms)
+
+    @property
+    def long_limit_ms(self) -> float:
+        return min(self._long_ms, self._cap_ms)
 
     @property
     def used_ms(self) -> float:
@@ -180,7 +215,7 @@ class StepBudget:
 
     def cap(self, limit_ms: float) -> None:
         """Shrink this step's limit, e.g. to an admitted request's deadline."""
-        self._limit_ms = min(self._limit_ms, max(0.0, limit_ms))
+        self._cap_ms = min(self._cap_ms, max(0.0, limit_ms))
 
     def observe(self, predicted_ms: float | None, measured_ms: float | None) -> None:
         """A step's GPU time arrived with its prediction: adjust the scale."""
@@ -270,22 +305,34 @@ def plan_allowances(
     (as `StepBudget.cap` does when the scheduler admits it).
     """
     cost = budget.cost
-    limit, used = budget.limit_ms, budget.used_ms
-    # An image's encode "fits no step" if it can't fit even when the step holds
-    # nothing but its decodes.
-    empty_step_ms = limit - budget.overhead_ms
+    used = budget.used_ms
+    long_on = budget.limit_ms >= budget.long_limit_ms  # already a long step
+    cap = budget.long_limit_ms  # the long limit, shrunk by TTFT deadlines
+    short = budget.limit_ms
+    # An image's encode "fits no step" if it can't fit even when a long step
+    # holds nothing but its decodes.
+    empty_step_ms = budget.long_limit_ms - budget.overhead_ms
     allowance: dict[str, float] = {}
     for p in prefill_order(pending, now_ms, cost, ttft_target_ms, aging_factor):
+        limit = cap if long_on else min(short, cap)
         left = max(0.0, limit - used)
+        left_encode = max(0.0, cap - used)
         encode = cost.encode_ms(p.remaining_encoder_tokens)
         full = cost.prefill_ms(p.remaining_prompt_tokens) + encode
-        if p.remaining_encoder_tokens and left < encode + cost.prefill_ms(1):
-            nothing_else = budget.is_empty() and used == budget.used_ms
-            if nothing_else and empty_step_ms < encode + cost.prefill_ms(1):
+        if p.remaining_encoder_tokens:
+            if left_encode >= encode + cost.prefill_ms(1):
+                give = min(full, left_encode)
+                long_on = True
+            elif (
+                budget.is_empty()
+                and used == budget.used_ms
+                and empty_step_ms < encode + cost.prefill_ms(1)
+            ):
                 # Its encode fits no step at all, and it's first in line: give
                 # it the step, so the scheduler runs it alone rather than never
                 # (aging guarantees it reaches the front).
-                give = left
+                give = left_encode
+                long_on = True
             else:
                 give = 0.0
         else:
@@ -295,5 +342,6 @@ def plan_allowances(
         if give > 0 and give >= full:
             deadline = ttft_target_ms[p.kind] - (now_ms - p.arrival_ms)
             if deadline >= used:
-                limit = min(limit, deadline)
+                cap = min(cap, deadline)
+                short = min(short, deadline)
     return allowance

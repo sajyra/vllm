@@ -294,3 +294,53 @@ def test_oversized_image_behind_urgent_text_waits_its_turn(cost):
     ]
     a = plan_allowances(b, pending, 1000, TARGETS)
     assert a["T"] > 0 and a["big"] == 0.0
+
+
+# --- short steps unless an image encode needs a long one (v3) -----------------
+
+
+def test_short_limit_for_text_long_limit_for_encodes(cost):
+    b = StepBudget(cost, target_ms=350, short_target_ms=180)
+    assert b.begin_step(16) == pytest.approx(180 - 12.08)
+    assert b.remaining_encode_ms() == pytest.approx(350 - 12.08)
+    b.allow_long_step()
+    assert b.remaining_ms() == pytest.approx(350 - 12.08)
+
+
+def test_fit_uses_long_headroom_only_for_an_encode(cost):
+    # Text in a short step: ~168 ms of prefill.
+    assert fit_request(167.92, 3000, None, 0, cost, remaining_encode_ms=337.92) == (
+        1865,
+        False,
+    )
+    # An image: its encode may use the long step's headroom.
+    n, encode = fit_request(167.92, 2331, 15, 2304, cost, remaining_encode_ms=337.92)
+    assert encode and n == 554
+
+
+def test_cap_applies_to_both_limits(cost):
+    b = StepBudget(cost, target_ms=350, short_target_ms=180)
+    b.begin_step(0)
+    b.cap(100.0)
+    assert b.remaining_ms() == pytest.approx(90.0)
+    assert b.remaining_encode_ms() == pytest.approx(90.0)
+
+
+def test_plan_short_for_text_long_once_an_image_is_in(cost):
+    b = StepBudget(cost, target_ms=350, short_target_ms=180)
+    b.begin_step(16)
+    text_only = plan_allowances(
+        b, [PendingPrefill("T", "text", 990, 3000, 0)], 1000, TARGETS
+    )
+    assert text_only["T"] == pytest.approx(180 - 12.08)
+    with_image = plan_allowances(
+        b,
+        [
+            PendingPrefill("img", "image", 0, 2331, 2304),  # waited 1 s: goes first
+            PendingPrefill("T", "text", 990, 3000, 0),
+        ],
+        1000,
+        TARGETS,
+    )
+    assert with_image["img"] == pytest.approx(350 - 12.08)  # encode + chunk
+    assert with_image["T"] == 0.0
