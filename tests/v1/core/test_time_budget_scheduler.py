@@ -287,6 +287,44 @@ def test_short_text_not_queued_behind_waiting_images(monkeypatch, quick):
     assert txt.num_prompt_tokens == 40
 
 
+# --- 2e. image steps sized to their encode and spaced apart (v3.2) --------------
+
+
+@pytest.mark.parametrize("spaced", [True, False])
+def test_image_steps_are_not_back_to_back(monkeypatch, spaced):
+    """Two images waiting. With spacing, the step after an image step encodes
+    nothing; without it (control), the second image encodes right away."""
+    s = make_scheduler(
+        time_budget_ms=350,
+        time_budget_short_ms=100,
+        time_budget_space_encodes=spaced,
+    )
+    clock = Clock(monkeypatch, s)
+    for k in range(2):
+        add(s, clock, f"img{k}", 2331, image_offset=0)
+    encoded = []
+    for _ in range(2):
+        out, _ = run_step(s)
+        clock.advance_ms(100)
+        encoded.append(bool(out.scheduled_encoder_inputs))
+    assert encoded[0]
+    assert encoded[1] is (not spaced)
+
+
+def test_image_step_capped_at_encode_plus_extra(monkeypatch):
+    s = make_scheduler(
+        time_budget_ms=350, time_budget_short_ms=100, time_budget_encode_extra_ms=30
+    )
+    clock = Clock(monkeypatch, s)
+    _start_decoders(s, clock)
+    add(s, clock, "img", 2331, image_offset=15)
+    out, before = run_step(s)
+    assert "img" in out.scheduled_encoder_inputs
+    assert composition_cost_ms(s, out, before) <= (
+        COST.step_overhead_ms(16) + COST.encode_ms(IMAGE_TOKENS) + 30 + 1e-6
+    )
+
+
 # --- 3. oversized image ----------------------------------------------------------
 
 

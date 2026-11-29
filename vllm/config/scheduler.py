@@ -223,6 +223,18 @@ class SchedulerConfig:
     steps keep time to first token low. Steps that encode an image can't be
     split and may run to `time_budget_ms`."""
 
+    time_budget_encode_extra_ms: float | None = Field(default=None, ge=0)
+    """With `time_budget_ms`: a step that encodes an image runs to at most the
+    encode plus this many milliseconds of other work, instead of the full
+    budget; the image's remaining prompt follows in short steps. None (the
+    default) lets image steps run to `time_budget_ms`."""
+
+    time_budget_space_encodes: bool = False
+    """With `time_budget_ms`: don't encode an image in the step right after
+    one that encoded an image, unless the image has waited twice its TTFT
+    target, so a request arriving during an image step never waits behind a
+    second one."""
+
     time_budget_cost: dict[str, float] = Field(
         default_factory=lambda: {
             "fixed_ms": 10.0,
@@ -404,6 +416,8 @@ class SchedulerConfig:
             "encoder_compute_budget",
             "time_budget_ms",
             "time_budget_short_ms",
+            "time_budget_encode_extra_ms",
+            "time_budget_space_encodes",
             "time_budget_cost",
             "time_budget_ttft_ms",
             "policy",

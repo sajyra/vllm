@@ -101,6 +101,8 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     time_budget_ms: float | None = None,
     time_budget_short_ms: float | None = None,
+    time_budget_encode_extra_ms: float | None = None,
+    time_budget_space_encodes: bool = False,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -154,6 +156,8 @@ def create_scheduler(
         policy=scheduling_policy,
         time_budget_ms=time_budget_ms,
         time_budget_short_ms=time_budget_short_ms,
+        time_budget_encode_extra_ms=time_budget_encode_extra_ms,
+        time_budget_space_encodes=time_budget_space_encodes,
     )
     # Cache config, optionally force APC
     cache_config = CacheConfig(

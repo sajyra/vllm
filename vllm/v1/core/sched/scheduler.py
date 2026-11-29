@@ -436,11 +436,15 @@ class Scheduler(SchedulerInterface):
                 StepCostModel(**self.scheduler_config.time_budget_cost),
                 target_ms=self.scheduler_config.time_budget_ms,
                 short_target_ms=self.scheduler_config.time_budget_short_ms,
+                encode_extra_ms=self.scheduler_config.time_budget_encode_extra_ms,
+                space_encodes=self.scheduler_config.time_budget_space_encodes,
             )
         # Predicted cost charged per request this step, refunded on preemption.
         self._time_charged: dict[str, float] = {}
         # Per in-progress prefill, its share of this step's plan (ms).
         self._running_allowance_ms: dict[str, float] = {}
+        # Encode cost of a request's chunk, from trim to admission.
+        self._pending_encode_ms: dict[str, float] = {}
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -799,6 +803,7 @@ class Scheduler(SchedulerInterface):
         if self.time_budget is not None:
             # Every running decode gets a token this step: charge them first.
             self._time_charged.clear()
+            self._pending_encode_ms.clear()
             self.time_budget.begin_step(
                 sum(1 for r in self.running if not r.is_prefill_chunk)
             )
@@ -1837,7 +1842,7 @@ class Scheduler(SchedulerInterface):
                 self.max_num_encoder_input_tokens - encoder_compute_budget
             )
             if self.time_budget is not None:
-                iteration_details.predicted_ms = self.time_budget.predicted_ms()
+                iteration_details.predicted_ms = self.time_budget.end_step()
 
         # Mamba boundary states must be handed off with exact block ids;
         # they cannot be reconstructed from a connector's append-only block
@@ -2998,6 +3003,8 @@ class Scheduler(SchedulerInterface):
             )
         else:
             image_start, encoder_tokens = None, 0
+        # An aged request may encode even in a step that spacing would skip.
+        aged = self._waited_ms(request) > 2.0 * self._ttft_target_ms(request)
         n, encode = fit_request(
             min(self.time_budget.remaining_ms(), allowance_ms),
             num_new_tokens,
@@ -3005,7 +3012,11 @@ class Scheduler(SchedulerInterface):
             encoder_tokens,
             cost,
             remaining_encode_ms=min(
-                self.time_budget.remaining_encode_ms(), allowance_ms
+                self.time_budget.remaining_encode_ms(
+                    cost.encode_ms(encoder_tokens) if encoder_inputs else None,
+                    force=aged,
+                ),
+                allowance_ms,
             ),
         )
         if (
@@ -3014,14 +3025,15 @@ class Scheduler(SchedulerInterface):
             and image_start == 0
             and self.time_budget.is_empty()
             and allowance_ms > 0
+            and (self.time_budget.encode_ok or aged)
         ):
             # The image doesn't fit even in a step with nothing else in it.
             # Run it alone rather than never: an item that fits no step would
             # otherwise wait forever. Reaching one token into it is enough to
             # encode it; its other tokens then prefill from the encoder cache.
-            after_encode_ms = self.time_budget.remaining_encode_ms() - cost.encode_ms(
-                encoder_tokens
-            )
+            after_encode_ms = self.time_budget.remaining_encode_ms(
+                force=True
+            ) - cost.encode_ms(encoder_tokens)
             n = min(num_new_tokens, max(1, cost.prefill_tokens_within(after_encode_ms)))
             encode = True
 
@@ -3038,6 +3050,7 @@ class Scheduler(SchedulerInterface):
             if i not in kept
         )
         kept_tokens = sum(request.get_num_encoder_embeds(i) for i in kept)
+        self._pending_encode_ms[request.request_id] = cost.encode_ms(kept_tokens)
         return (
             n,
             kept if encoder_inputs is not None else None,
@@ -3059,7 +3072,9 @@ class Scheduler(SchedulerInterface):
         assert self.time_budget is not None
         if encodes:
             # An image encode can't be split, so this step may run long.
-            self.time_budget.allow_long_step()
+            self.time_budget.allow_long_step(
+                self._pending_encode_ms.pop(request.request_id, None)
+            )
         self.time_budget.charge(cost_ms)
         self._time_charged[request.request_id] = (
             self._time_charged.get(request.request_id, 0.0) + cost_ms

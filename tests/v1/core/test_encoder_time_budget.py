@@ -379,3 +379,43 @@ def test_plan_fits_short_prompt_before_a_long_image_step(cost):
     a = plan_allowances(b, pending, 1000, TARGETS)
     assert a["t"] == pytest.approx(cost.prefill_ms(40))
     assert a["img"] > 0  # the image still gets its long step
+
+
+# --- image steps sized to their encode, and spaced apart (v3.2) -----------------
+
+
+def test_encode_step_runs_only_as_long_as_its_encode_needs(cost):
+    b = StepBudget(cost, target_ms=350, short_target_ms=100, encode_extra_ms=30)
+    b.begin_step(16)
+    enc = cost.encode_ms(1024)  # 896 px: 128 ms
+    assert b.remaining_encode_ms(enc) == pytest.approx(enc + 30)
+    b.allow_long_step(enc)
+    b.charge(enc + cost.prefill_ms(300))
+    assert b.limit_ms == pytest.approx(12.08 + enc + 30)
+    assert b.remaining_ms() < 5
+
+
+def test_no_encode_right_after_an_encode_unless_aged(cost):
+    b = StepBudget(cost, target_ms=350, short_target_ms=100, space_encodes=True)
+    b.begin_step(16)
+    b.allow_long_step(288.0)
+    b.end_step()
+    b.begin_step(16)
+    assert not b.encode_ok
+    assert b.remaining_encode_ms(288.0) == 0.0
+    assert b.remaining_encode_ms(288.0, force=True) > 288.0
+    b.end_step()  # this step didn't encode
+    b.begin_step(16)
+    assert b.encode_ok
+
+
+def test_plan_respects_spacing_but_not_for_aged_images(cost):
+    b = StepBudget(cost, target_ms=350, short_target_ms=100, space_encodes=True)
+    b.begin_step(16)
+    b.allow_long_step(288.0)
+    b.end_step()
+    b.begin_step(16)
+    fresh = PendingPrefill("fresh", "image", 900, 1051, 1024)
+    aged = PendingPrefill("aged", "image", -2500, 1051, 1024)
+    assert plan_allowances(b, [fresh], 1000, TARGETS)["fresh"] == 0.0
+    assert plan_allowances(b, [aged], 1000, TARGETS)["aged"] > 0.0

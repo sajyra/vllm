@@ -132,6 +132,8 @@ class StepBudget:
         target_ms: float = 350.0,
         gap_slo_ms: float = 400.0,
         short_target_ms: float | None = None,
+        encode_extra_ms: float | None = None,
+        space_encodes: bool = False,
     ) -> None:
         self.cost = cost
         self.target_ms = target_ms
@@ -145,6 +147,15 @@ class StepBudget:
         self._long_on = False
         self._used_ms = 0.0
         self._overhead_ms = 0.0
+        # A step with an encode runs to encode + encode_extra_ms at most (None:
+        # to the long limit). With space_encodes, a step right after one that
+        # encoded an image doesn't encode one, unless the image is aged.
+        self.encode_extra_ms = encode_extra_ms
+        self.space_encodes = space_encodes
+        self._long_cap_ms = 0.0
+        self._this_encoded = False
+        self._prev_encoded = False
+        self.encode_ok = True
 
     def begin_step(
         self, num_decodes: int, ms_since_last_token: list[float] | None = None
@@ -164,6 +175,9 @@ class StepBudget:
         self._short_ms = min(self.short_target_ms, self._long_ms)
         self._cap_ms = math.inf
         self._long_on = False
+        self._long_cap_ms = self._long_ms
+        self._this_encoded = False
+        self.encode_ok = not (self.space_encodes and self._prev_encoded)
         self._overhead_ms = self.cost.step_overhead_ms(num_decodes)
         self._used_ms = self._overhead_ms
         return self.remaining_ms()
@@ -181,22 +195,45 @@ class StepBudget:
         """Time left for work that doesn't need a long step."""
         return max(0.0, self.limit_ms - self._used_ms)
 
-    def remaining_encode_ms(self) -> float:
-        """Time left for work that includes an image encode."""
-        return max(0.0, min(self._long_ms, self._cap_ms) - self._used_ms)
+    def remaining_encode_ms(
+        self, encode_ms: float | None = None, force: bool = False
+    ) -> float:
+        """Time left for work that includes an image encode of `encode_ms`.
 
-    def allow_long_step(self) -> None:
-        """An encode was admitted: the step may run to the long limit."""
+        0 if this step mustn't encode (spacing), unless `force` (an aged
+        image). With `encode_extra_ms`, at most the encode plus that much.
+        """
+        if not (self.encode_ok or force):
+            return 0.0
+        left = min(self._long_cap_ms, self._cap_ms) - self._used_ms
+        if self.encode_extra_ms is not None and encode_ms is not None:
+            left = min(left, encode_ms + self.encode_extra_ms)
+        return max(0.0, left)
+
+    def allow_long_step(self, encode_ms: float | None = None) -> None:
+        """An encode was admitted: the step may run long, but with
+        `encode_extra_ms` only as long as the encode needs."""
         self._long_on = True
+        self._this_encoded = True
+        if self.encode_extra_ms is not None and encode_ms is not None:
+            self._long_cap_ms = min(
+                self._long_cap_ms, self._used_ms + encode_ms + self.encode_extra_ms
+            )
+
+    def end_step(self) -> float:
+        """The step is scheduled: remember whether it encoded, return its
+        predicted time."""
+        self._prev_encoded = self._this_encoded
+        return self._used_ms
 
     @property
     def limit_ms(self) -> float:
-        base = self._long_ms if self._long_on else self._short_ms
+        base = self._long_cap_ms if self._long_on else self._short_ms
         return min(base, self._cap_ms)
 
     @property
     def long_limit_ms(self) -> float:
-        return min(self._long_ms, self._cap_ms)
+        return min(self._long_cap_ms, self._cap_ms)
 
     @property
     def used_ms(self) -> float:
@@ -324,18 +361,25 @@ def plan_allowances(
     # holds nothing but its decodes.
     empty_step_ms = budget.long_limit_ms - budget.overhead_ms
     allowance: dict[str, float] = {}
+    extra = budget.encode_extra_ms
     for p in prefill_order(pending, now_ms, cost, ttft_target_ms, aging_factor):
         limit = cap if long_on else min(short, cap)
         left = max(0.0, limit - used)
-        left_encode = max(0.0, cap - used)
         encode = cost.encode_ms(p.remaining_encoder_tokens)
+        aged = now_ms - p.arrival_ms > aging_factor * ttft_target_ms[p.kind]
+        left_encode = max(0.0, cap - used) if (budget.encode_ok or aged) else 0.0
+        if extra is not None:
+            left_encode = min(left_encode, encode + extra)
         full = cost.prefill_ms(p.remaining_prompt_tokens) + encode
         if p.remaining_encoder_tokens:
             if left_encode >= encode + cost.prefill_ms(1):
                 give = min(full, left_encode)
                 long_on = True
+                if extra is not None:
+                    cap = min(cap, used + encode + extra)
             elif (
-                budget.is_empty()
+                (budget.encode_ok or aged)
+                and budget.is_empty()
                 and used == budget.used_ms
                 and empty_step_ms < encode + cost.prefill_ms(1)
             ):
