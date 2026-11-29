@@ -3116,12 +3116,15 @@ class Scheduler(SchedulerInterface):
             and self.encoder_cache_manager.get_cached_num_encoder_embeds(request, i)
             is None
         )
+        # Read-only check of encoder cache space (can_allocate would evict).
+        free = getattr(self.encoder_cache_manager, "num_freeable_slots", math.inf)
         return PendingPrefill(
             req_id=key,
             kind="image" if request.has_encoder_inputs else "text",
             arrival_ms=1000.0 * request.arrival_time,
             remaining_prompt_tokens=request.num_tokens - computed,
             remaining_encoder_tokens=encoder_tokens,
+            encode_admissible=encoder_tokens <= free,
         )
 
     def _plan_running_allowances(self) -> dict[str, float]:
@@ -3141,6 +3144,9 @@ class Scheduler(SchedulerInterface):
             pending,
             1000.0 * self._now(),
             self.scheduler_config.time_budget_ttft_ms,
+            encoder_cache_free=getattr(
+                self.encoder_cache_manager, "num_freeable_slots", math.inf
+            ),
         )
         return {r.request_id: plan[r.request_id] for r in running}
 

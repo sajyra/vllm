@@ -419,3 +419,26 @@ def test_plan_respects_spacing_but_not_for_aged_images(cost):
     aged = PendingPrefill("aged", "image", -2500, 1051, 1024)
     assert plan_allowances(b, [fresh], 1000, TARGETS)["fresh"] == 0.0
     assert plan_allowances(b, [aged], 1000, TARGETS)["aged"] > 0.0
+
+
+# --- an encode the cache can't admit doesn't block everyone else -----------------
+
+
+def test_inadmissible_image_gets_nothing_and_does_not_block(cost):
+    b = StepBudget(cost, target_ms=350, short_target_ms=100, encode_extra_ms=30)
+    b.begin_step(16)
+    waiting = PendingPrefill(
+        "new", "image", 0, 2331, 2304, encode_admissible=False
+    )  # least slack, but the encoder cache is full
+    in_progress = PendingPrefill("old", "image", 500, 1500, 0)  # already encoded
+    a = plan_allowances(b, [waiting, in_progress], 1000, TARGETS)
+    assert a["new"] == 0.0
+    assert a["old"] > 0.0
+
+
+def test_plan_tracks_cache_space_across_images(cost):
+    b = StepBudget(cost, target_ms=350)  # room in time for all three
+    b.begin_step(0)
+    imgs = [PendingPrefill(f"i{k}", "image", 0, 283, 256) for k in range(3)]
+    a = plan_allowances(b, imgs, 1000, TARGETS, encoder_cache_free=512)
+    assert sum(1 for v in a.values() if v > 0) == 2  # room for two, not three

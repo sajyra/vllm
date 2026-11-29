@@ -276,6 +276,9 @@ class PendingPrefill:
     arrival_ms: float
     remaining_prompt_tokens: int
     remaining_encoder_tokens: int  # images not yet encoded; 0 for text
+    # False if its encode can't be admitted now (e.g. the encoder cache is
+    # full); the plan then gives it nothing instead of reserving time for it.
+    encode_admissible: bool = True
 
 
 def ttft_slack_ms(
@@ -337,6 +340,7 @@ def plan_allowances(
     now_ms: float,
     ttft_target_ms: Mapping[str, float],
     aging_factor: float = 2.0,
+    encoder_cache_free: float = math.inf,
 ) -> dict[str, float]:
     """Share this step's remaining time among pending prefills by priority.
 
@@ -371,7 +375,13 @@ def plan_allowances(
         if extra is not None:
             left_encode = min(left_encode, encode + extra)
         full = cost.prefill_ms(p.remaining_prompt_tokens) + encode
-        if p.remaining_encoder_tokens:
+        fits_cache = p.remaining_encoder_tokens <= encoder_cache_free
+        if p.remaining_encoder_tokens and not (p.encode_admissible and fits_cache):
+            # Reserving time for an encode the scheduler will refuse would
+            # starve everyone else, including in-progress images whose
+            # finishing frees the cache it is waiting for.
+            give = 0.0
+        elif p.remaining_encoder_tokens:
             if left_encode >= encode + cost.prefill_ms(1):
                 give = min(full, left_encode)
                 long_on = True
@@ -394,6 +404,8 @@ def plan_allowances(
             give = min(full, left)
         allowance[p.req_id] = give
         used += give
+        if give > 0 and p.remaining_encoder_tokens:
+            encoder_cache_free -= p.remaining_encoder_tokens
         if give > 0 and give >= full:
             deadline = ttft_target_ms[p.kind] - (now_ms - p.arrival_ms)
             if deadline >= used:

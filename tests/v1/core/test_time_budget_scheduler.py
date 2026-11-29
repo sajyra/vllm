@@ -325,6 +325,32 @@ def test_image_step_capped_at_encode_plus_extra(monkeypatch):
     )
 
 
+# --- 2f. full encoder cache must not deadlock the plan ------------------------------
+
+
+@pytest.mark.parametrize("spaced", [False, True])
+def test_full_encoder_cache_does_not_deadlock(monkeypatch, spaced):
+    """Regression (session 9): with image steps capped at encode + 30 ms, many
+    images are encoded early and finish their prompts slowly, holding encoder
+    cache. A waiting image that can't get cache space must not be planned
+    ahead of the in-progress images whose finishing frees that space."""
+    s = make_scheduler(
+        time_budget_ms=350,
+        time_budget_short_ms=100,
+        time_budget_encode_extra_ms=30,
+        time_budget_space_encodes=spaced,
+        encoder_cache_size=2 * IMAGE_TOKENS,  # room for two 1344 px images
+    )
+    clock = Clock(monkeypatch, s)
+    imgs = [add(s, clock, f"img{k}", 2331, image_offset=0) for k in range(4)]
+    for _ in range(80):
+        run_step(s)
+        clock.advance_ms(100)
+        if all(r.num_computed_tokens >= r.num_prompt_tokens for r in imgs):
+            break
+    assert all(r.num_computed_tokens >= r.num_prompt_tokens for r in imgs)
+
+
 # --- 3. oversized image ----------------------------------------------------------
 
 
