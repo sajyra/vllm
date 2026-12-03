@@ -442,3 +442,106 @@ def test_plan_tracks_cache_space_across_images(cost):
     imgs = [PendingPrefill(f"i{k}", "image", 0, 283, 256) for k in range(3)]
     a = plan_allowances(b, imgs, 1000, TARGETS, encoder_cache_free=512)
     assert sum(1 for v in a.values() if v > 0) == 2  # room for two, not three
+
+
+# --- aged share: aged requests get a share of time, not always first place -------
+
+
+def test_aged_last_when_not_aged_first(cost):
+    aged = PendingPrefill("aged", "text", -1000, 200, 0)
+    fresh = PendingPrefill("fresh", "text", 990, 1000, 0)
+    assert _ids(prefill_order([aged, fresh], 1000, cost, TARGETS)) == ["aged", "fresh"]
+    order = prefill_order([aged, fresh], 1000, cost, TARGETS, aged_first=False)
+    assert _ids(order) == ["fresh", "aged"]
+
+
+def test_without_a_share_aged_always_first(cost):
+    b = StepBudget(cost)
+    b.begin_step(0)
+    b.charge(340.0, aged=True)
+    b.end_step()
+    assert b.aged_first
+
+
+def test_aged_credit_goes_negative_then_recovers(cost):
+    b = StepBudget(cost, target_ms=350, aged_share=0.25)
+    b.begin_step(0)  # 10 ms overhead
+    assert b.aged_first  # credit starts at 0
+    b.charge(300.0, aged=True)
+    b.end_step()  # owed 0.25 x 310 = 77.5, got 300
+    assert b.aged_credit_ms == pytest.approx(77.5 - 300.0)
+    assert not b.aged_first
+    for _ in range(8):  # steps with no aged work: +0.25 x 110 each
+        b.begin_step(0)
+        b.charge(100.0)
+        b.end_step()
+    assert b.aged_credit_ms == pytest.approx(-222.5 + 8 * 27.5)  # -2.5
+    assert not b.aged_first
+    b.begin_step(0)
+    b.charge(100.0)
+    b.end_step()
+    assert b.aged_first
+
+
+def test_aged_credit_is_bounded(cost):
+    b = StepBudget(cost, target_ms=350, aged_share=0.25)
+    for _ in range(100):  # nothing aged for a long time
+        b.begin_step(0)
+        b.charge(300.0)
+        b.end_step()
+    assert b.aged_credit_ms == pytest.approx(350.0)  # not banked beyond one step
+    for _ in range(5):  # then aged work fills every step
+        b.begin_step(0)
+        b.charge(340.0, aged=True)
+        b.end_step()
+    assert b.aged_credit_ms == pytest.approx(-350.0)  # debt bounded too
+
+
+def test_aged_refund_returns_credit(cost):
+    b = StepBudget(cost, target_ms=350, aged_share=0.25)
+    b.begin_step(0)
+    b.charge(300.0, aged=True)
+    b.refund(300.0, aged=True)  # e.g. the request was preempted
+    b.end_step()
+    assert b.aged_credit_ms == pytest.approx(0.25 * 10.0)
+    assert b.aged_first
+
+
+def _owe_aged_nothing(b, cost):
+    b.begin_step(0)
+    b.charge(340.0, aged=True)
+    b.end_step()
+    b.begin_step(16)
+
+
+def test_plan_serves_on_time_text_before_aged_image_once_share_used(cost):
+    # Same request pair as test_aged_in_progress_image_goes_first, but aged
+    # requests have just had more than their share.
+    b = StepBudget(cost, aged_share=0.25)
+    _owe_aged_nothing(b, cost)
+    pending = [
+        PendingPrefill("old", "image", -2500, 1800, 0),  # aged
+        PendingPrefill("T", "text", 700, 3000, 0),  # on time
+    ]
+    a = plan_allowances(b, pending, 1000, TARGETS)
+    # T finishes its prompt this step (270 ms), so the step must end by its
+    # deadline (200 ms from now): T gets what fits in that, the image the rest.
+    assert a["T"] > 0.0
+    assert a["T"] + a["old"] <= 350.0
+    assert a["T"] >= a["old"]
+    # The control: with aged first, the image takes its 162 ms before T.
+    b2 = StepBudget(cost)
+    b2.begin_step(16)
+    assert plan_allowances(b2, pending, 1000, TARGETS)["old"] == pytest.approx(162.0)
+
+
+def test_aged_work_fills_leftover_time(cost):
+    b = StepBudget(cost, aged_share=0.25)
+    _owe_aged_nothing(b, cost)
+    pending = [
+        PendingPrefill("old", "text", -2000, 3000, 0),  # aged, 270 ms
+        PendingPrefill("T", "text", 990, 200, 0),  # on time, 18 ms
+    ]
+    a = plan_allowances(b, pending, 1000, TARGETS)
+    assert a["T"] == pytest.approx(18.0)
+    assert a["old"] > 200.0  # not idle: aged work uses what on-time work leaves

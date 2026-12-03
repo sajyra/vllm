@@ -482,6 +482,44 @@ def test_accounting_never_undercounts_under_preemption(monkeypatch):
     assert preempted_any, "test setup did not trigger a preemption"
 
 
+# --- sustained overload: aged requests get a share, not first place ----------------
+
+
+@pytest.mark.parametrize("aged_share", [0.25, None])
+def test_overload_keeps_serving_requests_that_can_still_make_it(
+    monkeypatch, aged_share
+):
+    """A backlog of requests that have all waited past the aging bound, and a
+    new text request every step. With aged requests always first (the control,
+    aged_share=None) the backlog takes every step, so no new request gets its
+    first token in time: under overload, "oldest first" serves only requests
+    that have already missed. With an aged share, new requests are served on
+    time and the backlog still drains."""
+    s = make_scheduler(time_budget_ms=350, time_budget_aged_share=aged_share)
+    clock = Clock(monkeypatch, s)
+    # 30 x 270 ms of prefill: more than the 20 steps in which new requests arrive.
+    backlog = [add(s, clock, f"old{i}", 3000, max_tokens=2) for i in range(30)]
+    clock.advance_ms(2000)  # waited 2 s > 2 x 500 ms: aged
+
+    fresh, seen, on_time = [], set(), 0
+    for step in range(60):
+        if step < 20:
+            fresh.append(add(s, clock, f"new{step}", 1500, max_tokens=2))
+        out, before = run_step(s)
+        clock.advance_ms(composition_cost_ms(s, out, before))
+        for req in fresh:
+            if req.num_output_tokens > 0 and req.request_id not in seen:
+                seen.add(req.request_id)
+                on_time += 1000 * (clock.now - req.arrival_time) <= 500
+    assert len(seen) == 20
+    if aged_share is None:
+        assert on_time <= 2
+    else:
+        assert on_time >= 16  # of 20
+    # Either way, the backlog isn't starved.
+    assert all(r.num_computed_tokens >= r.num_prompt_tokens for r in backlog)
+
+
 # --- refusing unsupported setups ---------------------------------------------------
 
 

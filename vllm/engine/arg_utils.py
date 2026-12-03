@@ -700,6 +700,7 @@ class EngineArgs:
         SchedulerConfig.time_budget_encode_extra_ms
     )
     time_budget_space_encodes: bool = SchedulerConfig.time_budget_space_encodes
+    time_budget_aged_share: float | None = SchedulerConfig.time_budget_aged_share
     time_budget_cost: dict[str, float] = get_field(SchedulerConfig, "time_budget_cost")
     time_budget_ttft_ms: dict[str, float] = get_field(
         SchedulerConfig, "time_budget_ttft_ms"
@@ -1818,6 +1819,10 @@ class EngineArgs:
             **scheduler_kwargs["time_budget_space_encodes"],
         )
         scheduler_group.add_argument(
+            "--time-budget-aged-share",
+            **scheduler_kwargs["time_budget_aged_share"],
+        )
+        scheduler_group.add_argument(
             "--time-budget-cost", **scheduler_kwargs["time_budget_cost"]
         )
         scheduler_group.add_argument(
@@ -2723,6 +2728,7 @@ class EngineArgs:
             time_budget_short_ms=self.time_budget_short_ms,
             time_budget_encode_extra_ms=self.time_budget_encode_extra_ms,
             time_budget_space_encodes=self.time_budget_space_encodes,
+            time_budget_aged_share=self.time_budget_aged_share,
             time_budget_cost=self.time_budget_cost,
             time_budget_ttft_ms=self.time_budget_ttft_ms,
             is_multimodal_model=model_config.is_multimodal_model,

@@ -438,6 +438,7 @@ class Scheduler(SchedulerInterface):
                 short_target_ms=self.scheduler_config.time_budget_short_ms,
                 encode_extra_ms=self.scheduler_config.time_budget_encode_extra_ms,
                 space_encodes=self.scheduler_config.time_budget_space_encodes,
+                aged_share=self.scheduler_config.time_budget_aged_share,
             )
         # Predicted cost charged per request this step, refunded on preemption.
         self._time_charged: dict[str, float] = {}
@@ -1022,7 +1023,8 @@ class Scheduler(SchedulerInterface):
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             if self.time_budget is not None:
                                 self.time_budget.refund(
-                                    self._time_charged.pop(preempted_req_id, 0.0)
+                                    self._time_charged.pop(preempted_req_id, 0.0),
+                                    aged=self._is_aged(preempted_req),
                                 )
                             token_budget += restored
                             input_budget += restored + draft_slots
@@ -3004,7 +3006,7 @@ class Scheduler(SchedulerInterface):
         else:
             image_start, encoder_tokens = None, 0
         # An aged request may encode even in a step that spacing would skip.
-        aged = self._waited_ms(request) > 2.0 * self._ttft_target_ms(request)
+        aged = self._is_aged(request)
         n, encode = fit_request(
             min(self.time_budget.remaining_ms(), allowance_ms),
             num_new_tokens,
@@ -3075,7 +3077,7 @@ class Scheduler(SchedulerInterface):
             self.time_budget.allow_long_step(
                 self._pending_encode_ms.pop(request.request_id, None)
             )
-        self.time_budget.charge(cost_ms)
+        self.time_budget.charge(cost_ms, aged=self._is_aged(request))
         self._time_charged[request.request_id] = (
             self._time_charged.get(request.request_id, 0.0) + cost_ms
         )
@@ -3126,6 +3128,10 @@ class Scheduler(SchedulerInterface):
             remaining_encoder_tokens=encoder_tokens,
             encode_admissible=encoder_tokens <= free,
         )
+
+    def _is_aged(self, request: Request) -> bool:
+        """Waited more than 2x its TTFT target (prefill_order's aging_factor)."""
+        return self._waited_ms(request) > 2.0 * self._ttft_target_ms(request)
 
     def _plan_running_allowances(self) -> dict[str, float]:
         """Per in-progress prefill, the ms it may use this step."""
@@ -3179,6 +3185,7 @@ class Scheduler(SchedulerInterface):
                 now_ms,
                 self.time_budget.cost,
                 self.scheduler_config.time_budget_ttft_ms,
+                aged_first=self.time_budget.aged_first,
             )
         ]
         if order == slots:

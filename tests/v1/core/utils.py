@@ -103,6 +103,7 @@ def create_scheduler(
     time_budget_short_ms: float | None = None,
     time_budget_encode_extra_ms: float | None = None,
     time_budget_space_encodes: bool = False,
+    time_budget_aged_share: float | None = None,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -158,6 +159,7 @@ def create_scheduler(
         time_budget_short_ms=time_budget_short_ms,
         time_budget_encode_extra_ms=time_budget_encode_extra_ms,
         time_budget_space_encodes=time_budget_space_encodes,
+        time_budget_aged_share=time_budget_aged_share,
     )
     # Cache config, optionally force APC
     cache_config = CacheConfig(

@@ -134,6 +134,7 @@ class StepBudget:
         short_target_ms: float | None = None,
         encode_extra_ms: float | None = None,
         space_encodes: bool = False,
+        aged_share: float | None = None,
     ) -> None:
         self.cost = cost
         self.target_ms = target_ms
@@ -156,6 +157,17 @@ class StepBudget:
         self._this_encoded = False
         self._prev_encoded = False
         self.encode_ok = True
+        # Aged requests (waited > aging_factor x target) are guaranteed a share
+        # of GPU time instead of always going first. Credit = the share of
+        # recent step time they were owed minus what they got. While it's >= 0
+        # they go first; while it's negative, requests that can still make
+        # their deadline go first and aged ones fill what's left. None: aged
+        # always first (the v3.2 rule). Under sustained overload almost
+        # everyone ages, and "aged first" turns into first come, first served
+        # over requests that have all already missed.
+        self.aged_share = aged_share
+        self._aged_credit_ms = 0.0
+        self._aged_used_ms = 0.0
 
     def begin_step(
         self, num_decodes: int, ms_since_last_token: list[float] | None = None
@@ -180,6 +192,7 @@ class StepBudget:
         self.encode_ok = not (self.space_encodes and self._prev_encoded)
         self._overhead_ms = self.cost.step_overhead_ms(num_decodes)
         self._used_ms = self._overhead_ms
+        self._aged_used_ms = 0.0
         return self.remaining_ms()
 
     @property
@@ -224,7 +237,30 @@ class StepBudget:
         """The step is scheduled: remember whether it encoded, return its
         predicted time."""
         self._prev_encoded = self._this_encoded
+        if self.aged_share is not None:
+            # Held within one long step either way, so credit can't pile up
+            # while nothing is aged, and one long aged step can't lock aged
+            # requests out for long.
+            bound = self.target_ms
+            self._aged_credit_ms = min(
+                bound,
+                max(
+                    -bound,
+                    self._aged_credit_ms
+                    + self.aged_share * self._used_ms
+                    - self._aged_used_ms,
+                ),
+            )
         return self._used_ms
+
+    @property
+    def aged_first(self) -> bool:
+        """Do aged requests go first this step?"""
+        return self.aged_share is None or self._aged_credit_ms >= 0.0
+
+    @property
+    def aged_credit_ms(self) -> float:
+        return self._aged_credit_ms
 
     @property
     def limit_ms(self) -> float:
@@ -243,12 +279,16 @@ class StepBudget:
         """Predicted GPU time of the step as scheduled so far."""
         return self._used_ms
 
-    def charge(self, ms: float) -> None:
+    def charge(self, ms: float, aged: bool = False) -> None:
         self._used_ms += ms
+        if aged:
+            self._aged_used_ms += ms
 
-    def refund(self, ms: float) -> None:
+    def refund(self, ms: float, aged: bool = False) -> None:
         """Undo a charge, e.g. for a request preempted later in the step."""
         self._used_ms = max(0.0, self._used_ms - ms)
+        if aged:
+            self._aged_used_ms = max(0.0, self._aged_used_ms - ms)
 
     def cap(self, limit_ms: float) -> None:
         """Shrink this step's limit, e.g. to an admitted request's deadline."""
@@ -299,6 +339,7 @@ def prefill_order(
     ttft_target_ms: Mapping[str, float],
     aging_factor: float = 2.0,
     quick_ms: float = 25.0,
+    aged_first: bool = True,
 ) -> list[PendingPrefill]:
     """The order in which the scheduler should try pending prefills.
 
@@ -313,6 +354,9 @@ def prefill_order(
       4. late: slack < 0 but not yet aged. Least slack first. They have
          already missed, so they go after everyone who can still make it;
          if they keep waiting they become aged.
+
+    With aged_first=False (aged requests have used their share of GPU time,
+    see `StepBudget.aged_share`), the aged group moves to the end.
     """
     aged, quick, on_time, late = [], [], [], []
     for p in pending:
@@ -331,7 +375,8 @@ def prefill_order(
     aged.sort(key=lambda p: p.arrival_ms)
     for group in (quick, on_time, late):
         group.sort(key=lambda t: (t[0], t[1]))
-    return aged + [p for group in (quick, on_time, late) for *_, p in group]
+    rest = [p for group in (quick, on_time, late) for *_, p in group]
+    return aged + rest if aged_first else rest + aged
 
 
 def plan_allowances(
@@ -366,7 +411,14 @@ def plan_allowances(
     empty_step_ms = budget.long_limit_ms - budget.overhead_ms
     allowance: dict[str, float] = {}
     extra = budget.encode_extra_ms
-    for p in prefill_order(pending, now_ms, cost, ttft_target_ms, aging_factor):
+    for p in prefill_order(
+        pending,
+        now_ms,
+        cost,
+        ttft_target_ms,
+        aging_factor,
+        aged_first=budget.aged_first,
+    ):
         limit = cap if long_on else min(short, cap)
         left = max(0.0, limit - used)
         encode = cost.encode_ms(p.remaining_encoder_tokens)
@@ -395,7 +447,8 @@ def plan_allowances(
             ):
                 # Its encode fits no step at all, and it's first in line: give
                 # it the step, so the scheduler runs it alone rather than never
-                # (aging guarantees it reaches the front).
+                # (aging guarantees it reaches the front: with an aged share,
+                # once aged requests are owed time again).
                 give = left_encode
                 long_on = True
             else:

@@ -235,6 +235,14 @@ class SchedulerConfig:
     target, so a request arriving during an image step never waits behind a
     second one."""
 
+    time_budget_aged_share: float | None = Field(default=None, gt=0, le=1)
+    """With `time_budget_ms`: requests that have waited more than twice their
+    TTFT target are guaranteed this share of GPU time while others compete,
+    instead of always going first. Once they've had it, requests that can
+    still meet their target go first. Under sustained overload this keeps
+    serving the requests that can be saved while the backlog still drains.
+    None (the default): aged requests always go first."""
+
     time_budget_cost: dict[str, float] = Field(
         default_factory=lambda: {
             "fixed_ms": 10.0,
@@ -418,6 +426,7 @@ class SchedulerConfig:
             "time_budget_short_ms",
             "time_budget_encode_extra_ms",
             "time_budget_space_encodes",
+            "time_budget_aged_share",
             "time_budget_cost",
             "time_budget_ttft_ms",
             "policy",
